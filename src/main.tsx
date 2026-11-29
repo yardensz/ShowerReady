@@ -40,10 +40,15 @@ function App() {
   const [message, setMessage] = useState('');
   useEffect(() => {
     if (!db) { setReady(true); return; }
-    void db.auth.getUser().then(({ data, error }) => {
+    void db.auth.getSession().then(async ({ data, error }) => {
       if (error) setMessage(errorText(error));
-      setUser(data.user); setReady(true);
-    });
+      if (data.session) {
+        const verified = await db!.auth.getUser();
+        if (verified.error) setMessage(errorText(verified.error));
+        setUser(verified.data.user);
+      } else setUser(null);
+      setReady(true);
+    }).catch(e => { setMessage(errorText(e)); setReady(true); });
     const { data } = db.auth.onAuthStateChange((_event, session) => setUser(session?.user ?? null));
     return () => data.subscription.unsubscribe();
   }, []);

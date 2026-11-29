@@ -17,6 +17,10 @@ For local weather API, run `npx wrangler dev` in a second terminal after buildin
 
 Account deletion requires deploying `supabase/functions/delete-account` with Supabase CLI and setting its `APP_ORIGIN` secret to the exact production origin. Supabase supplies the service role key to Edge Functions; it must remain there, never in the browser. The function verifies the caller's JWT before deleting their own auth user; PostgreSQL foreign-key cascades remove that user's heater records.
 
+## Hosted URL and remaining sign-in setup
+
+The static Site is published at https://showerready-yarden.curiousfoxglove5.chatgpt.site . It uses the public Supabase project URL and publishable key embedded at build time. To make sign-in work, configure Google OAuth in the Supabase project `Dud_Calculator`: enable Google under Authentication → Providers, create an OAuth client in Google Cloud, and use `https://kceqyyoznatzxxqvtwjs.supabase.co/auth/v1/callback` as Google's authorized redirect URI. In Supabase Authentication → URL Configuration, set Site URL and/or an allowed redirect URL to `https://showerready-yarden.curiousfoxglove5.chatgpt.site`. The dashboard OAuth configuration has not been verified by an interactive sign-in. After changing settings, sign in through the live site and test a personal heater entry; RLS was separately tested with two transaction-only users.
+
 ## Current behavior and limitations
 
 - A deterministic two-layer energy model covers heating, solar gain, cooling, showers, and approximate pipe waiting. It searches heating intervals on a ten-minute grid. Parameters live in `src/engine.ts` and are **heuristics pending field validation**, especially collector efficiency, losses, flow, inlet temperature, and thermostat setting. They are not derived from household measurements.
