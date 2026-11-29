@@ -405,7 +405,6 @@ function Settings({ heater, events, busy, action, refresh }: { heater: Heater; e
           await db!.auth.signOut();
           }, 'החשבון נמחק.');
         }}>מחק חשבון</Button>
-        <p className="muted">הפעולה זמינה רק לאחר פריסת פונקציית המחיקה והגדרת APP_ORIGIN ב־Supabase.</p>
       </details>
     </div></section>;
 }

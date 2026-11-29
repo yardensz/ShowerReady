@@ -1,6 +1,6 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
-const origin = Deno.env.get('APP_ORIGIN');
+const origin = Deno.env.get('APP_ORIGIN') ?? 'https://showerready-yarden.curiousfoxglove5.chatgpt.site';
 function reply(body: object, status: number, requestOrigin: string | null) {
   const allowed = Boolean(origin && requestOrigin === origin);
   return new Response(JSON.stringify(body), { status, headers: {
