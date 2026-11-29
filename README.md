@@ -1,1 +1,33 @@
 # ShowerReady
+
+Hebrew RTL web application estimating available hot-shower minutes and conservative electrical heating time for one private solar water heater. **An estimate, not a sensor reading or a switch controller.**
+
+## Local setup
+
+Requires Node 20+ and a Supabase project. The two migrations in `supabase/migrations/` are already applied to the connected `Dud_Calculator` project; apply them in order only if setting up a **different** project. Copy `.env.example` to `.env.local`; set the project's URL and **publishable** (or legacy anon) key. Do not use a secret or service-role key in Vite configuration. Enable Google in Supabase Authentication → Providers. Configure its OAuth client and callback using the instructions in [Supabase Google sign-in](https://supabase.com/docs/guides/auth/social-sign-in/auth-google). Add the local origin and eventual production origin to Supabase Auth redirect allowlist; see [redirect URL configuration](https://supabase.com/docs/guides/auth/redirect-urls).
+
+```bash
+npm install
+npm test
+npm run build
+npm run dev
+```
+
+For local weather API, run `npx wrangler dev` in a second terminal after building; Vite proxies `/api` to port 8787. The Worker in `worker/` supports a future direct Cloudflare deployment. The frontend also has a validated, cached Open-Meteo fallback for static hosting when `/api/weather` is unavailable. Set the two public `VITE_` variables in the build environment and configure production OAuth redirect URLs; never publish the service key. The `.openai/hosting.json` manifest identifies the live static Site created for this repository. A direct deployment into the owner's personal Cloudflare account requires authenticating Wrangler to that account.
+
+Account deletion requires deploying `supabase/functions/delete-account` with Supabase CLI and setting its `APP_ORIGIN` secret to the exact production origin. Supabase supplies the service role key to Edge Functions; it must remain there, never in the browser. The function verifies the caller's JWT before deleting their own auth user; PostgreSQL foreign-key cascades remove that user's heater records.
+
+## Current behavior and limitations
+
+- A deterministic two-layer energy model covers heating, solar gain, cooling, showers, and approximate pipe waiting. It searches heating intervals on a ten-minute grid. Parameters live in `src/engine.ts` and are **heuristics pending field validation**, especially collector efficiency, losses, flow, inlet temperature, and thermostat setting. They are not derived from household measurements.
+- The weather API uses Open-Meteo hourly ambient temperature and **horizontal** shortwave radiation. This is an approximate solar input for a tilted collector, with no verified Israeli collector calibration. It does not imply an exact temperature of the water. Responses are cached at the edge for 10 minutes. Forecasts older than six hours are rejected.
+- Unknown initial state is an ensemble of plausible temperatures; weather alone cannot recover shower use that was never reported. Feedback and calibration are saved for later analysis; **they currently do not automatically adjust model parameters**. A single qualitative response cannot identify capacity or efficiency.
+- A known capacity takes precedence over a household-size prior: 1–2 → 80 L, 3–4 → 120 L, 5 → 150 L, 6–8 → 200 L, 9+ unknown at least 200 L. These are purchasing heuristics, not measured installed capacities. Without a known capacity the calculation spans several possible tank sizes, which remain heuristic.
+- Only a limited city list is available. Recurring shower rules are projected virtually; time windows are sampled at their start/end and planned events also have an absent scenario. A virtual occurrence cannot yet be edited or skipped independently. Verified error calibration, deployed account deletion, model rollback, and richer multi-event window combinations require further work before the complete MVP acceptance checklist is met. Spring-forward gaps are moved to the next available minute; fall-back times choose the earlier occurrence.
+- Supabase tables use owner-scoped RLS. The migrations were applied to the connected `Dud_Calculator` project on 2026-11-29, and `supabase/tests/rls.sql` passed against two transaction-only test users; the transaction was rolled back and no fixture rows remained. The security advisor reported no findings. Google OAuth and the browser's actual sign-in/data flow have **not** been tested against this project. Keep the site private until they pass.
+
+## Model provenance
+
+Units: W power, Wh energy, L volume, minutes UI, °C internal. Water heat capacity ~1.163 Wh/(L·°C). `2500 W × 40 min = 1666.7 Wh`, provided the element stays energized. Solar radiation API reports a preceding-hour mean in W/m²; integration multiplies by hours. All numeric defaults in `src/engine.ts` require measured validation and user corrections. Do not treat the prior state scenarios as measured temperatures.
+
+Provider and deployment references: [Open-Meteo forecast documentation](https://open-meteo.com/en/docs), [Cloudflare Static Assets](https://developers.cloudflare.com/workers/static-assets/), [Supabase RLS](https://supabase.com/docs/guides/database/postgres/row-level-security).

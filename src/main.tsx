@@ -1,0 +1,408 @@
+import React, { useEffect, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { User } from '@supabase/supabase-js';
+import { capacityPrior, DEFAULTS, MODEL_VERSION, predict } from './engine';
+import type { InitialReport, Prediction } from './engine';
+import { asUsageEvent, CITIES, configured, db, fetchWeather, loadEvents, loadHeater, loadRules } from './data';
+import type { City, Heater, StoredEvent, WeatherResponse } from './data';
+import { expandRecurrences, israelInputTime, israelTimeToUtc } from './time';
+import type { RecurrenceRule } from './time';
+import './style.css';
+
+type Tab = 'forecast' | 'events' | 'feedback' | 'settings';
+const labels: Record<InitialReport, string> = {
+  cold: 'אין כרגע מים חמים שימושיים', low: 'מעט מים חמים',
+  some: 'מספיק לכמה מקלחות', abundant: 'נראה שיש הרבה מים חמים', unknown: 'לא יודע / לא בדקתי',
+};
+const feedbackLabels = {
+  cold_at_start: 'קרים כבר בהתחלה', ran_out_midway: 'נגמרו באמצע',
+  almost_enough: 'כמעט הספיקו', enough: 'הספיקו כמו שרציתי',
+  lots_left: 'נשארו הרבה מים חמים',
+} as const;
+type FeedbackCategory = keyof typeof feedbackLabels;
+const localTime = (d: Date) => new Intl.DateTimeFormat('he-IL', {
+  timeZone: 'Asia/Jerusalem', day: '2-digit', month: '2-digit', year: 'numeric',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+}).format(d);
+function errorText(error: unknown) { return error instanceof Error ? error.message : 'אירעה שגיאה. נסו שוב.'; }
+function Button({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  return <button {...props}>{children}</button>;
+}
+
+function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [ready, setReady] = useState(false);
+  const [heater, setHeater] = useState<Heater | null>(null);
+  const [events, setEvents] = useState<StoredEvent[]>([]);
+  const [rules, setRules] = useState<RecurrenceRule[]>([]);
+  const [tab, setTab] = useState<Tab>('forecast');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    if (!db) { setReady(true); return; }
+    void db.auth.getUser().then(({ data, error }) => {
+      if (error) setMessage(errorText(error));
+      setUser(data.user); setReady(true);
+    });
+    const { data } = db.auth.onAuthStateChange((_event, session) => setUser(session?.user ?? null));
+    return () => data.subscription.unsubscribe();
+  }, []);
+  useEffect(() => {
+    if (!user) { setHeater(null); setEvents([]); setRules([]); return; }
+    let live = true;
+    void loadHeater().then(async h => {
+      if (!live) return;
+      setHeater(h);
+      if (h) { setEvents(await loadEvents(h.id)); setRules(await loadRules(h.id)); }
+    }).catch(e => live && setMessage(errorText(e)));
+    return () => { live = false; };
+  }, [user]);
+  async function refresh() {
+    const h = await loadHeater(); setHeater(h);
+    if (h) { setEvents(await loadEvents(h.id)); setRules(await loadRules(h.id)); }
+  }
+  async function action(work: () => Promise<void>, success = 'נשמר בהצלחה.') {
+    setBusy(true); setMessage('');
+    try { await work(); setMessage(success); }
+    catch (e) { setMessage(errorText(e)); }
+    finally { setBusy(false); }
+  }
+  return <div className="shell">
+    <header className="topbar"><div className="brand"><span className="brand-mark">◒</span>
+      <span>ShowerReady<small>מתכננים מקלחת, בלי לנחש</small></span></div>
+      {user && <Button className="text-button" onClick={() => void db!.auth.signOut()}>יציאה מהחשבון</Button>}
+    </header>
+    <main>
+      {message && <div role="status" className="notice">{message}</div>}
+      {!ready ? <p>טוענים…</p> : !configured ? <section className="card">
+        <h1>נדרשת הגדרת Supabase</h1><p>הקוד מוכן להרצה. כדי להשתמש בחשבון פרטי, הגדירו את משתני הסביבה והפעילו את המיגרציה לפי README.</p>
+      </section> : !user ? <section className="hero">
+        <span className="eyebrow">מקלחת חמה, בתזמון טוב</span>
+        <h1>כמה זמן מקלחת חמה צפוי להיות לך?</h1>
+        <p>ShowerReady משלב מזג אוויר, נתוני הדוד והדיווחים שלך כדי להעריך כמה זמן יספיקו המים ומתי כדאי להפעיל את החימום.</p>
+        <Button className="primary" onClick={() => void action(async () => {
+          const { error } = await db!.auth.signInWithOAuth({ provider: 'google',
+            options: { redirectTo: window.location.origin } }); if (error) throw error;
+        }, '')}>כניסה עם Google</Button>
+        <p className="muted">ההערכה אינה מדידה של הדוד. דיווחים שלך ישפרו את ההבנה לאורך זמן.</p>
+      </section> : !heater ? <Onboarding userId={user.id} busy={busy} save={async value =>
+        action(async () => { const { error } = await db!.from('heater_systems').insert(value);
+          if (error) throw error; await refresh(); }, '')} /> : <>
+        <nav className="tabs" aria-label="ניווט ראשי">
+          {([['forecast','תחזית'],['events','אירועים'],['feedback','פידבק וכיול'],['settings','הגדרות']] as const)
+            .map(([id, text]) => <Button key={id} className={tab === id ? 'selected' : ''} aria-current={tab === id ? 'page' : undefined}
+              onClick={() => setTab(id)}>{text}</Button>)}
+        </nav>
+        {tab === 'forecast' && <Forecast heater={heater} events={events} rules={rules} busy={busy} action={action} />}
+        {tab === 'events' && <Events heater={heater} events={events} rules={rules} busy={busy} action={action} refresh={refresh} />}
+        {tab === 'feedback' && <Feedback heater={heater} busy={busy} action={action} />}
+        {tab === 'settings' && <Settings heater={heater} events={events} busy={busy} action={action} refresh={refresh} />}
+      </>}
+    </main><footer>ShowerReady · הערכה בלבד, ללא שליטה במפסק · מזג אוויר: Open-Meteo</footer>
+  </div>;
+}
+
+function Onboarding({ userId, busy, save }: { userId: string; busy: boolean; save: (value: object) => Promise<void> }) {
+  const [city, setCity] = useState<City>('haifa');
+  const [people, setPeople] = useState('');
+  const [capacity, setCapacity] = useState('');
+  const [report, setReport] = useState<InitialReport>('unknown');
+  const prior = capacityPrior(people ? Number(people) : null);
+  return <section className="card narrow"><span className="eyebrow">מתחילים</span><h1>נכיר את הדוד שלך</h1>
+    <p>אפשר להתחיל גם כשלא יודעים את גודל הדוד. הצעה לפי מספר אנשים היא ניחוש לגבי גודל הדוד שהותקן, ולא מדידה או תחזית צריכה.</p>
+    <form onSubmit={e => { e.preventDefault(); void save({ owner_user_id: userId, city,
+      household_users_count: people ? Number(people) : null,
+      capacity_l: capacity ? Number(capacity) : prior.liters,
+      capacity_origin: capacity ? 'user_known' : prior.liters ? 'household_prior' : 'unknown',
+      initial_report: report, state_observed_at: new Date().toISOString() }); }}>
+      <label>יישוב מקורב<select value={city} onChange={e => setCity(e.target.value as City)}>
+        {Object.entries(CITIES).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+      </select></label>
+      <label>כמה אנשים משתמשים בדרך כלל במים חמים בבית? (אופציונלי)
+        <input type="number" min="1" max="30" value={people} onChange={e => setPeople(e.target.value)} /></label>
+      <label>נפח הדוד בליטרים, אם ידוע (אופציונלי)
+        <input type="number" min="20" max="2000" value={capacity} onChange={e => setCapacity(e.target.value)} list="capacities" />
+        <datalist id="capacities">{[30,45,60,80,120,150,200].map(v => <option value={v} key={v} />)}</datalist>
+      </label>
+      {!capacity && <p className="hint">{prior.liters ? `נשתמש זמנית בהערכה של ${prior.liters} ליטר.` : 'נחשב לפי כמה תרחישי נפח; רמת הוודאות תהיה נמוכה.'}</p>}
+      <label>מה מצב המים החמים כרגע? (אופציונלי)
+        <select value={report} onChange={e => setReport(e.target.value as InitialReport)}>
+          {Object.entries(labels).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+        </select></label>
+      <Button type="submit" className="primary" disabled={busy}>שמירה והמשך</Button>
+    </form></section>;
+}
+
+function Forecast({ heater, events, rules, busy, action }: { heater: Heater; events: StoredEvent[]; rules: RecurrenceRule[]; busy: boolean;
+  action: (work: () => Promise<void>, success?: string) => Promise<void> }) {
+  const [target, setTarget] = useState(israelInputTime(new Date(Date.now() + 60 * 60_000)));
+  const [count, setCount] = useState(1);
+  const [duration, setDuration] = useState(10);
+  const [result, setResult] = useState<Prediction | null>(null);
+  const [weather, setWeather] = useState<WeatherResponse | null>(null);
+  return <section className="grid"><div className="card">
+    <span className="eyebrow">תכנון מקלחת</span><h1>מתי צריך מים חמים?</h1>
+    <p>בחר את שעת היעד וכמה זמן תרצה להתקלח. ההמלצה תשקלל את מה שדיווחת ואת תחזית השמש.</p>
+    <form onSubmit={e => { e.preventDefault(); void action(async () => {
+      setResult(null);
+      if (heater.configuration_type === 'other') throw new Error('המודל אינו תומך בתצורת דוד זו.');
+      const weather = await fetchWeather(heater.city); setWeather(weather);
+      const nowMs = Date.now();
+      const targetMs = Date.parse(israelTimeToUtc(target));
+      const observedMs = Date.parse(heater.state_observed_at);
+      const hasRecentObservation = heater.initial_report !== 'unknown' && nowMs - observedMs < 48 * 3_600_000;
+      const p = { ...DEFAULTS, capacityL: Number(heater.capacity_l ?? 120),
+        heaterW: Number(heater.heater_power_w), collectorAreaM2: Number(heater.collector_area_m2),
+        pipeWaitSeconds: Number(heater.pipe_wait_seconds) };
+      const capacityScenariosL = heater.capacity_l ?
+        (heater.capacity_origin === 'user_known' ? undefined :
+          [Math.max(30, Number(heater.capacity_l) * .7), Number(heater.capacity_l), Number(heater.capacity_l) * 1.3]) :
+        (heater.household_users_count && heater.household_users_count >= 9 ? [200, 250, 300] : [80, 120, 150]);
+      const recurring = expandRecurrences(rules, nowMs, targetMs,
+        new Set(events.map(e => e.recurrence_occurrence_key).filter((key): key is string => Boolean(key))));
+      const prediction = predict({ nowMs, startMs: hasRecentObservation ? observedMs : nowMs,
+        targetMs, showerCount: count, showerDurationMin: duration,
+        report: hasRecentObservation ? heater.initial_report : 'unknown', params: p, capacityScenariosL,
+        weather: weather.series, weatherRetrievedMs: Date.parse(weather.retrievedAt),
+        events: [...events.map(asUsageEvent), ...recurring] });
+      if (!heater.capacity_l || heater.capacity_origin !== 'user_known' || heater.shade !== 'none' ||
+          heater.cleanliness !== 'normal') prediction.reasons.push('חלק מנתוני הדוד והקולט משוערים או לא ידועים.');
+      const { error } = await db!.from('predictions').insert({ heater_id: heater.id,
+        target_at: new Date(targetMs).toISOString(),
+        input_snapshot: { createdAt: new Date(nowMs).toISOString(), count, duration,
+          city: heater.city, report: hasRecentObservation ? heater.initial_report : 'unknown',
+          observationAt: hasRecentObservation ? heater.state_observed_at : null,
+          weather, params: p, capacityScenariosL,
+          events: [...events.map(asUsageEvent), ...recurring] },
+        output_snapshot: prediction, model_version: MODEL_VERSION });
+      if (error) throw error;
+      setResult(prediction);
+    }, 'התחזית נשמרה בחשבון שלך.'); }}>
+      <label>שעת יעד<input type="datetime-local" required value={target} onChange={e => setTarget(e.target.value)} /></label>
+      <div className="form-row"><label>מספר מקלחות<input type="number" min="1" max="10" required value={count}
+        onChange={e => setCount(Number(e.target.value))} /></label>
+      <label>דקות לכל מקלחת<input type="number" min="1" max="90" required value={duration}
+        onChange={e => setDuration(Number(e.target.value))} /></label></div>
+      <Button className="primary" disabled={busy}>חשב תחזית</Button>
+    </form></div>
+    <div className="card outcome" aria-live="polite"><span className="eyebrow">ההערכה שלך</span>
+      {result ? <><h2>צפויות להספיק לכ־{Math.round(result.centralMin)} דקות</h2>
+        <p>טווח תרחישים: {Math.round(result.lowerMin)}–{Math.round(result.upperMin)} דקות. היעד שלך: {result.requiredMin} דקות.</p>
+        <div className="recommendation">{result.heatingMinutes === null ? 'לא ניתן לבסס זמן חימום שיספיק עד שעת היעד.' :
+          result.heatingMinutes === 0 ? 'לפי התרחישים, אין כרגע צורך בחימום חשמלי נוסף.' :
+            `המלצה שמרנית: כ־${result.heatingMinutes} דקות חימום, בסמוך לשעת היעד.`}</div>
+        <p className="muted">רמת הביטחון ראשונית. אין מדידה ישירה של חום המים.</p>
+        <details><summary>איך חושבה ההמלצה?</summary>
+          <ul>{result.reasons.map(v => <li key={v}>{v}</li>)}</ul>
+          <p>מזג אוויר מ־{weather && localTime(new Date(weather.retrievedAt))}. הקרינה היא למשטח אופקי באזור {CITIES[heater.city]}, ולא מדידה על הקולט.</p>
+          <p>מודל {result.trace.model}; דוד {heater.capacity_l ?? 'לא ידוע'} ל׳ ({heater.capacity_origin === 'user_known' ? 'ידוע' : 'משוער'}), גוף חימום {heater.heater_power_w} W.</p>
+        </details></> : <p className="empty">התחזית תופיע כאן לאחר שתבחר את שעת היעד.</p>}
+    </div></section>;
+}
+
+function Events({ heater, events, rules, busy, action, refresh }: { heater: Heater; events: StoredEvent[]; rules: RecurrenceRule[]; busy: boolean;
+  action: (work: () => Promise<void>, success?: string) => Promise<void>; refresh: () => Promise<void> }) {
+  const [type, setType] = useState<StoredEvent['type']>('shower');
+  const [status, setStatus] = useState<StoredEvent['status']>('confirmed');
+  const [time, setTime] = useState(israelInputTime(new Date()));
+  const [windowEnd, setWindowEnd] = useState('');
+  const [duration, setDuration] = useState(10);
+  const [repeatTime, setRepeatTime] = useState('19:00');
+  const [repeatEnd, setRepeatEnd] = useState('20:00');
+  const [weekdays, setWeekdays] = useState([0,1,2,3,4,5,6]);
+  return <section className="grid"><div className="card"><h1>דיווח או תכנון אירוע</h1>
+    <p>דיווח מאושר על מקלחת או חימום משפיע על החיזוי. אירוע מתוכנן מוצג כתרחיש עתידי.</p>
+    <form onSubmit={e => { e.preventDefault(); void action(async () => {
+      if (status === 'confirmed' && Date.parse(israelTimeToUtc(time)) > Date.now() + 60_000)
+        throw new Error('אי אפשר לדווח שאירוע עתידי כבר קרה. בחרו "מתוכנן".');
+      const { error } = await db!.from('usage_events').insert({ heater_id: heater.id, type, status,
+        window_start_utc: israelTimeToUtc(time),
+        window_end_utc: windowEnd ? israelTimeToUtc(windowEnd) : null,
+        duration_min: duration }); if (error) throw error; await refresh();
+    }); }}>
+      <div className="form-row"><label>סוג<select value={type} onChange={e => setType(e.target.value as StoredEvent['type'])}>
+        <option value="shower">מקלחת</option><option value="electric">חימום חשמלי</option><option value="other">שימוש אחר במים חמים</option>
+      </select></label><label>מצב<select value={status} onChange={e => setStatus(e.target.value as StoredEvent['status'])}>
+        <option value="confirmed">קרה בפועל</option><option value="planned">מתוכנן</option>
+      </select></label></div>
+      <label>תחילת אירוע / חלון (שעון ישראל)<input type="datetime-local" required value={time} onChange={e => setTime(e.target.value)} /></label>
+      <label>סיום חלון משוער (אופציונלי)<input type="datetime-local" min={time} value={windowEnd} onChange={e => setWindowEnd(e.target.value)} /></label>
+      <label>משך בדקות<input type="number" min="1" max="240" required value={duration} onChange={e => setDuration(Number(e.target.value))} /></label>
+      <Button className="primary" disabled={busy}>שמור אירוע</Button></form></div>
+    <div className="card"><h2>האירועים שלי</h2>
+      {events.length === 0 ? <p className="empty">עדיין אין אירועים.</p> : <ul className="event-list">{events.map(e =>
+        <li key={e.id}><div><strong>{e.type === 'shower' ? 'מקלחת' : e.type === 'electric' ? 'חימום חשמלי' : 'שימוש אחר'}</strong>
+          <small>{localTime(new Date(e.window_start_utc))} · {e.duration_min} דקות · {e.status === 'confirmed' ? 'בוצע' : e.status === 'skipped' ? 'בוטל' : 'מתוכנן'}</small></div>
+          {e.status !== 'skipped' && <Button className="text-button" disabled={busy} onClick={() => void action(async () => {
+            const { error } = await db!.from('usage_events').update({ status: 'skipped' }).eq('id', e.id);
+            if (error) throw error; await refresh();
+          }, 'האירוע בוטל.')}>בטל</Button>}</li>)}</ul>}
+      <details><summary>מקלחת קבועה בשבוע</summary><p>אירוע מחזורי נשאר מתוכנן עד שמדווחים שהוא קרה.</p>
+        <form onSubmit={e => { e.preventDefault(); void action(async () => {
+          const { error } = await db!.from('recurrence_rules').insert({ heater_id: heater.id,
+            type: 'shower', weekdays, local_window_start: repeatTime,
+            local_window_end: repeatEnd, duration_min: duration,
+            effective_from: israelInputTime(new Date()).slice(0, 10) });
+          if (error) throw error; await refresh();
+        }); }}>
+          <fieldset><legend>ימים בשבוע</legend><div className="weekday-row">{['א׳','ב׳','ג׳','ד׳','ה׳','ו׳','ש׳'].map((label, day) =>
+            <label className="choice" key={day}><input type="checkbox" checked={weekdays.includes(day)}
+              onChange={() => setWeekdays(current => current.includes(day) ? current.filter(v => v !== day) : [...current, day])} />{label}</label>)}</div></fieldset>
+          <div className="form-row"><label>מתחיל בערך ב־<input type="time" required value={repeatTime} onChange={e => setRepeatTime(e.target.value)} /></label>
+          <label>עד שעה<input type="time" required min={repeatTime} value={repeatEnd} onChange={e => setRepeatEnd(e.target.value)} /></label></div>
+          <Button disabled={busy || weekdays.length === 0}>שמור חזרה</Button></form>
+        {rules.length > 0 && <ul className="event-list">{rules.map(rule => <li key={rule.id}>
+          <span>מקלחת קבועה · {rule.local_window_start.slice(0,5)}–{rule.local_window_end.slice(0,5)}</span>
+          <Button className="text-button" disabled={busy} onClick={() => void action(async () => {
+            const { error } = await db!.from('recurrence_rules').delete().eq('id', rule.id);
+            if (error) throw error; await refresh();
+          }, 'החזרה הוסרה.')}>הסר</Button></li>)}</ul>}
+      </details>
+    </div></section>;
+}
+
+function Feedback({ heater, busy, action }: { heater: Heater; busy: boolean;
+  action: (work: () => Promise<void>, success?: string) => Promise<void> }) {
+  const [category, setCategory] = useState<FeedbackCategory>('enough');
+  const [note, setNote] = useState('');
+  const [heat, setHeat] = useState(40);
+  const [showerMin, setShowerMin] = useState(12);
+  const [calibrationStart, setCalibrationStart] = useState<InitialReport>('unknown');
+  const [linkPrevious, setLinkPrevious] = useState(false);
+  const [previous, setPrevious] = useState<{ id: string; target_at: string } | null>(null);
+  const [history, setHistory] = useState<{ category: FeedbackCategory; created_at: string }[]>([]);
+  const [diagnosis, setDiagnosis] = useState('');
+  useEffect(() => {
+    let live = true;
+    void Promise.all([
+      db!.from('predictions').select('id,target_at').eq('heater_id', heater.id)
+        .order('created_at', { ascending: false }).limit(1),
+      db!.from('feedback').select('category,created_at').eq('heater_id', heater.id)
+        .order('created_at', { ascending: false }).limit(30),
+    ]).then(([predictions, feedback]) => {
+      if (!live) return;
+      if (predictions.data?.length) setPrevious(predictions.data[0]);
+      if (feedback.data) setHistory(feedback.data as typeof history);
+    });
+    return () => { live = false; };
+  }, [heater.id]);
+  return <section className="grid"><div className="card"><h1>איך היו המים?</h1>
+    <p>שאלה אחת, חמש אפשרויות. התשובה נשמרת כתצפית איכותנית ואינה מתורגמת לטמפרטורה מדודה.</p>
+    {previous && <label className="choice"><input type="checkbox" checked={linkPrevious}
+      onChange={e => setLinkPrevious(e.target.checked)} />קשר לתחזית האחרונה ליעד {localTime(new Date(previous.target_at))}, אם היא שייכת למקלחת זו</label>}
+    <form onSubmit={e => { e.preventDefault(); void action(async () => {
+      const { error } = await db!.from('feedback').insert({ heater_id: heater.id,
+        prediction_id: linkPrevious ? previous?.id ?? null : null, category, note: note || null });
+      if (error) throw error; setNote('');
+      setHistory(items => [{ category, created_at: new Date().toISOString() }, ...items].slice(0, 30));
+    }, 'הפידבק נשמר. כרגע הוא אינו משנה אוטומטית פרמטרים מתוך תצפית יחידה.'); }}>
+      <fieldset><legend>מה קרה במקלחת?</legend>{Object.entries(feedbackLabels).map(([value, label]) =>
+        <label className="choice" key={value}><input type="radio" name="feedback" value={value} checked={category === value}
+          onChange={() => setCategory(value as FeedbackCategory)} /> {label}</label>)}</fieldset>
+      <label>הערה (אופציונלית)<textarea maxLength={1000} value={note} onChange={e => setNote(e.target.value)} /></label>
+      <Button className="primary" disabled={busy}>שמור פידבק</Button></form>
+      <details><summary>בדוק מחדש את החיזוי</summary>
+        <p>הבדיקה מסכמת דפוסי דיווח ואינה משנה את המודל מתוך מספר קטן של תשובות.</p>
+        <Button type="button" onClick={() => {
+          if (history.length < 3) setDiagnosis('יש עדיין מעט מדי דיווחים כדי לזהות דפוס.');
+          else {
+            const shortages = history.filter(item => ['cold_at_start','ran_out_midway','almost_enough'].includes(item.category)).length;
+            setDiagnosis(shortages >= 3 ?
+              'דיווחת על כמה מקרים של חוסר. כדאי לבדוק את נפח הדוד, זמן ההמתנה בצינור ושימושים שלא דווחו לפני שינוי הנחות החימום.' :
+              'לא זוהה דפוס חוסר חוזר. המשך דיווחים בתקופות ומזג אוויר שונים יעזור להעריך את התחזית.');
+          }
+        }}>נתח דיווחים</Button>
+        {diagnosis && <p role="status">{diagnosis}</p>}
+      </details></div>
+    <div className="card"><h2>ניסוי כיול ידני</h2>
+      <p>אפשר לתעד מצב התחלתי, זמן חימום ומקלחת. ניסוי יחיד לא קובע מהו נפח הדוד או יעילות הקולט.</p>
+      <form onSubmit={e => { e.preventDefault(); void action(async () => {
+        const { error } = await db!.from('calibration_sessions').insert({ heater_id: heater.id,
+          start_report: calibrationStart, heating_minutes: heat, shower_minutes: showerMin,
+          feedback_category: category }); if (error) throw error;
+      }, 'הניסוי נשמר. נדרשות תצפיות נוספות לפני התאמה אוטומטית של המודל.'); }}>
+        <label>מצב המים לפני החימום<select value={calibrationStart} onChange={e => setCalibrationStart(e.target.value as InitialReport)}>
+          {Object.entries(labels).map(([key, text]) => <option key={key} value={key}>{text}</option>)}</select></label>
+        <label>דקות חימום<input type="number" min="0" max="240" required value={heat} onChange={e => setHeat(Number(e.target.value))} /></label>
+        <label>דקות מקלחת<input type="number" min="0" max="240" required value={showerMin} onChange={e => setShowerMin(Number(e.target.value))} /></label>
+        <p className="hint">הניסוי ישמור גם את בחירת הפידבק הנוכחית: {feedbackLabels[category]}.</p>
+        <Button disabled={busy}>תעד ניסוי</Button></form></div></section>;
+}
+
+function Settings({ heater, events, busy, action, refresh }: { heater: Heater; events: StoredEvent[]; busy: boolean;
+  action: (work: () => Promise<void>, success?: string) => Promise<void>; refresh: () => Promise<void> }) {
+  const [capacity, setCapacity] = useState(String(heater.capacity_l ?? ''));
+  const [power, setPower] = useState(String(heater.heater_power_w));
+  const [collector, setCollector] = useState(String(heater.collector_area_m2));
+  const [pipe, setPipe] = useState(String(heater.pipe_wait_seconds));
+  const [report, setReport] = useState<InitialReport>('unknown');
+  const [shade, setShade] = useState(heater.shade);
+  const [cleanliness, setCleanliness] = useState(heater.cleanliness);
+  const [configuration, setConfiguration] = useState(heater.configuration_type);
+  const [deleteText, setDeleteText] = useState('');
+  async function exportData() {
+    await action(async () => {
+      const [feedback, calibrations, predictions] = await Promise.all([
+        db!.from('feedback').select('*').eq('heater_id', heater.id),
+        db!.from('calibration_sessions').select('*').eq('heater_id', heater.id),
+        db!.from('predictions').select('*').eq('heater_id', heater.id),
+      ]);
+      for (const result of [feedback, calibrations, predictions]) if (result.error) throw result.error;
+      const blob = new Blob([JSON.stringify({ heater, events, feedback: feedback.data,
+        calibrations: calibrations.data, predictions: predictions.data }, null, 2)], { type: 'application/json' });
+      const link = document.createElement('a'); link.href = URL.createObjectURL(blob);
+      link.download = 'showerready-export.json'; link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    }, 'הנתונים יוצאו לקובץ JSON.');
+  }
+  return <section className="grid"><div className="card"><h1>הגדרות הדוד</h1>
+    <p>הנתונים שהזנת בעצמך נשמרים בנפרד מהערכות המערכת. דיווח חדש על מצב המים מעגן את החיזוי מכאן והלאה.</p>
+    <form onSubmit={e => { e.preventDefault(); void action(async () => {
+      const updated = { capacity_l: capacity ? Number(capacity) : null,
+        capacity_origin: capacity ? 'user_known' : 'unknown',
+        heater_power_w: Number(power), collector_area_m2: Number(collector),
+        pipe_wait_seconds: Number(pipe), shade, cleanliness, configuration_type: configuration };
+      const { error } = await db!.from('heater_systems').update(updated).eq('id', heater.id);
+      if (error) throw error;
+      await refresh();
+    }); }}>
+      <label>נפח ידוע בליטרים<input type="number" min="20" max="2000" value={capacity} onChange={e => setCapacity(e.target.value)} /></label>
+      <div className="form-row"><label>הספק גוף חימום (W)<input type="number" min="0" max="10000" value={power} onChange={e => setPower(e.target.value)} /></label>
+      <label>שטח קולט משוער (מ״ר)<input type="number" step="0.1" min="0" max="20" value={collector} onChange={e => setCollector(e.target.value)} /></label></div>
+      <label>המתנה למים חמים בצינור (שניות)<input type="number" min="0" max="600" value={pipe} onChange={e => setPipe(e.target.value)} /></label>
+      <details><summary>אפשרויות מתקדמות</summary>
+        <label>הצללה<select value={shade} onChange={e => setShade(e.target.value as Heater['shade'])}>
+          <option value="unknown">לא יודע</option><option value="none">ללא הצללה חריגה</option><option value="partial">חלקית</option></select></label>
+        <label>מצב הקולט<select value={cleanliness} onChange={e => setCleanliness(e.target.value as Heater['cleanliness'])}>
+          <option value="unknown">לא יודע</option><option value="normal">ללא בעיה ידועה</option><option value="suspected">חשד ללכלוך</option></select></label>
+        <label>תצורה<select value={configuration} onChange={e => setConfiguration(e.target.value as Heater['configuration_type'])}>
+          <option value="regular">דוד וקולט פרטיים</option><option value="unknown">לא יודע</option><option value="other">מערכת אחרת</option></select></label>
+      </details>
+      <Button className="primary" disabled={busy}>שמור הגדרות</Button></form>
+      <form onSubmit={e => { e.preventDefault(); void action(async () => {
+        const { error } = await db!.rpc('record_initial_state', { target_heater: heater.id, new_report: report });
+        if (error) throw error; await refresh();
+      }, 'מצב המים עודכן מכאן והלאה, בלי למחוק אירועים קודמים.'); }}>
+        <label>עדכון מצב המים כעת<select value={report} onChange={e => setReport(e.target.value as InitialReport)}>
+          {Object.entries(labels).map(([key, value]) => <option key={key} value={key}>{value}</option>)}</select></label>
+        <Button disabled={busy}>שמור תצפית חדשה</Button>
+      </form></div>
+    <div className="card"><h2>הנתונים שלי</h2><p>אפשר לייצא את הפרופיל, האירועים, התחזיות והפידבק שלך.</p>
+      <Button disabled={busy} onClick={() => void exportData()}>ייצוא JSON</Button>
+      <details><summary>מחיקת החשבון וכל הנתונים</summary>
+        <p>המחיקה סופית ותסיר את חשבון ההתחברות ואת כל נתוני הדוד. מומלץ לייצא את הנתונים קודם.</p>
+        <label>כדי לאשר, הקלד DELETE<input value={deleteText} onChange={e => setDeleteText(e.target.value)} autoComplete="off" /></label>
+        <Button className="danger" disabled={busy || deleteText !== 'DELETE'} onClick={() => {
+          if (!window.confirm('למחוק לצמיתות את חשבון ShowerReady ואת כל הנתונים שלו?')) return;
+          void action(async () => {
+          const { error } = await db!.functions.invoke('delete-account', { body: { confirmation: deleteText } });
+          if (error) throw error;
+          await db!.auth.signOut();
+          }, 'החשבון נמחק.');
+        }}>מחק חשבון</Button>
+        <p className="muted">הפעולה זמינה רק לאחר פריסת פונקציית המחיקה והגדרת APP_ORIGIN ב־Supabase.</p>
+      </details>
+    </div></section>;
+}
+
+createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>);
