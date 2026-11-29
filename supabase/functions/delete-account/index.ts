@@ -1,11 +1,15 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
-const origin = Deno.env.get('APP_ORIGIN') ?? 'https://showerready-yarden.curiousfoxglove5.chatgpt.site';
+const allowedOrigins = new Set([
+  'https://showerready.jordengx1.workers.dev',
+  'https://showerready-yarden.curiousfoxglove5.chatgpt.site',
+  ...(Deno.env.get('APP_ORIGIN')?.split(',').map(value => value.trim()).filter(Boolean) ?? []),
+]);
 function reply(body: object, status: number, requestOrigin: string | null) {
-  const allowed = Boolean(origin && requestOrigin === origin);
+  const allowed = Boolean(requestOrigin && allowedOrigins.has(requestOrigin));
   return new Response(JSON.stringify(body), { status, headers: {
     'content-type': 'application/json',
-    ...(allowed ? { 'access-control-allow-origin': origin!, 'vary': 'Origin' } : {}),
+    ...(allowed ? { 'access-control-allow-origin': requestOrigin!, 'vary': 'Origin' } : {}),
     'access-control-allow-headers': 'authorization, apikey, content-type, x-client-info',
     'access-control-allow-methods': 'POST, OPTIONS',
   } });
@@ -13,7 +17,7 @@ function reply(body: object, status: number, requestOrigin: string | null) {
 
 Deno.serve(async request => {
   const requestOrigin = request.headers.get('origin');
-  if (!origin || requestOrigin !== origin) return reply({ error: 'Origin not allowed' }, 403, requestOrigin);
+  if (!requestOrigin || !allowedOrigins.has(requestOrigin)) return reply({ error: 'Origin not allowed' }, 403, requestOrigin);
   if (request.method === 'OPTIONS') return reply({}, 200, requestOrigin);
   if (request.method !== 'POST') return reply({ error: 'Method not allowed' }, 405, requestOrigin);
   const token = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1];
