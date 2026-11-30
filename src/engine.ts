@@ -1,6 +1,8 @@
 /** Deterministic, deliberately conservative two-layer thermal model. Internal energy is Wh. */
 export const WATER_WH_PER_L_C = 1.163;
-export const MODEL_VERSION = '0.1.1';
+export const MODEL_VERSION = '0.1.2';
+/** Approximate share of elapsed shower time with water flowing; self-reported survey mean ~79%. */
+export const SHOWER_FLOW_TIME_SHARE = 0.80;
 export type InitialReport = 'cold' | 'low' | 'some' | 'abundant' | 'unknown';
 export type Confidence = 'low' | 'improving';
 export interface WeatherHour {
