@@ -28,6 +28,9 @@ p { line-height: 1.7; color: #35515e; }
 .outcome { background: #eaf5ef; border-color: #cde2da; }
 .outcome h2 { font-size: clamp(1.5rem, 3vw, 2.3rem); }
 .recommendation { background: #fff; border-right: 4px solid #dc8c3f; border-radius: 9px; padding: 1.1rem; font-weight: 700; margin: 1.3rem 0; }
+.plan-check { background: #fff; border: 1px solid #cde2da; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+.plan-check input { max-width: 160px; }
+.plan-check p { margin-bottom: 0; }
 .notice { background: #e6f2f5; border: 1px solid #b1d5d9; border-radius: 12px; padding: .8rem 1rem; margin-bottom: 1rem; }
 .muted, .hint, .empty { color: #58717b; font-size: .9rem; }
 .hint { padding: .4rem .8rem; border-right: 3px solid #db9a4b; }
