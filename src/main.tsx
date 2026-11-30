@@ -101,7 +101,7 @@ function App() {
         {tab === 'forecast' && <Forecast heater={heater} events={events} rules={rules} busy={busy} action={action} />}
         {tab === 'events' && <Events heater={heater} events={events} rules={rules} busy={busy} action={action} refresh={refresh} />}
         {tab === 'feedback' && <Feedback heater={heater} busy={busy} action={action} />}
-        {tab === 'settings' && <Settings heater={heater} events={events} busy={busy} action={action} refresh={refresh} />}
+        {tab === 'settings' && <Settings heater={heater} busy={busy} action={action} refresh={refresh} />}
       </>}
     </main><footer>ShowerReady · הערכה בלבד, ללא שליטה במפסק · מזג אוויר: Open-Meteo</footer>
   </div>;
@@ -144,6 +144,7 @@ function Forecast({ heater, events, rules, busy, action }: { heater: Heater; eve
   const [count, setCount] = useState(1);
   const [duration, setDuration] = useState(10);
   const [result, setResult] = useState<Prediction | null>(null);
+  const [resultTargetMs, setResultTargetMs] = useState<number | null>(null);
   const [weather, setWeather] = useState<WeatherResponse | null>(null);
   return <section className="grid"><div className="card">
     <span className="eyebrow">תכנון מקלחת</span><h1>מתי צריך מים חמים?</h1>
@@ -181,13 +182,14 @@ function Forecast({ heater, events, rules, busy, action }: { heater: Heater; eve
           events: [...events.map(asUsageEvent), ...recurring] },
         output_snapshot: prediction, model_version: MODEL_VERSION });
       if (error) throw error;
+      setResultTargetMs(targetMs);
       setResult(prediction);
     }, 'התחזית נשמרה בחשבון שלך.'); }}>
-      <label>שעת יעד<input type="datetime-local" required value={target} onChange={e => setTarget(e.target.value)} /></label>
+      <label>שעת יעד<input type="datetime-local" required value={target} onChange={e => { setTarget(e.target.value); setResult(null); }} /></label>
       <div className="form-row"><label>מספר מקלחות<input type="number" min="1" max="10" required value={count}
-        onChange={e => setCount(Number(e.target.value))} /></label>
+        onChange={e => { setCount(Number(e.target.value)); setResult(null); }} /></label>
       <label>דקות לכל מקלחת<input type="number" min="1" max="90" required value={duration}
-        onChange={e => setDuration(Number(e.target.value))} /></label></div>
+        onChange={e => { setDuration(Number(e.target.value)); setResult(null); }} /></label></div>
       <Button className="primary" disabled={busy}>חשב תחזית</Button>
     </form></div>
     <div className="card outcome" aria-live="polite"><span className="eyebrow">ההערכה שלך</span>
@@ -195,7 +197,7 @@ function Forecast({ heater, events, rules, busy, action }: { heater: Heater; eve
         <p>טווח תרחישים: {Math.round(result.lowerMin)}–{Math.round(result.upperMin)} דקות. היעד שלך: {result.requiredMin} דקות.</p>
         <div className="recommendation">{result.heatingMinutes === null ? 'לא ניתן לבסס זמן חימום שיספיק עד שעת היעד.' :
           result.heatingMinutes === 0 ? 'לפי התרחישים, אין כרגע צורך בחימום חשמלי נוסף.' :
-            `המלצה שמרנית: כ־${result.heatingMinutes} דקות חימום, בסמוך לשעת היעד.`}</div>
+            `המלצה שמרנית: כ־${result.heatingMinutes} דקות חימום עד שעת היעד. התחלה משוערת: ${localTime(new Date(resultTargetMs! - result.heatingMinutes * 60_000))}.`}</div>
         <p className="muted">רמת הביטחון ראשונית. אין מדידה ישירה של חום המים.</p>
         <details><summary>איך חושבה ההמלצה?</summary>
           <ul>{result.reasons.map(v => <li key={v}>{v}</li>)}</ul>
@@ -334,7 +336,7 @@ function Feedback({ heater, busy, action }: { heater: Heater; busy: boolean;
         <Button disabled={busy}>תעד ניסוי</Button></form></div></section>;
 }
 
-function Settings({ heater, events, busy, action, refresh }: { heater: Heater; events: StoredEvent[]; busy: boolean;
+function Settings({ heater, busy, action, refresh }: { heater: Heater; busy: boolean;
   action: (work: () => Promise<void>, success?: string) => Promise<void>; refresh: () => Promise<void> }) {
   const [capacity, setCapacity] = useState(String(heater.capacity_l ?? ''));
   const [power, setPower] = useState(String(heater.heater_power_w));
@@ -347,14 +349,23 @@ function Settings({ heater, events, busy, action, refresh }: { heater: Heater; e
   const [deleteText, setDeleteText] = useState('');
   async function exportData() {
     await action(async () => {
-      const [feedback, calibrations, predictions] = await Promise.all([
-        db!.from('feedback').select('*').eq('heater_id', heater.id),
-        db!.from('calibration_sessions').select('*').eq('heater_id', heater.id),
-        db!.from('predictions').select('*').eq('heater_id', heater.id),
-      ]);
-      for (const result of [feedback, calibrations, predictions]) if (result.error) throw result.error;
-      const blob = new Blob([JSON.stringify({ heater, events, feedback: feedback.data,
-        calibrations: calibrations.data, predictions: predictions.data }, null, 2)], { type: 'application/json' });
+      const tables = ['usage_events', 'recurrence_rules', 'predictions', 'feedback',
+        'initial_state_observations', 'calibration_sessions', 'model_parameter_versions'] as const;
+      const collections = await Promise.all(tables.map(async table => {
+        const rows: unknown[] = [];
+        const pageSize = 500;
+        for (let offset = 0;; offset += pageSize) {
+          const { data, error } = await db!.from(table).select('*').eq('heater_id', heater.id)
+            .order('created_at', { ascending: true }).order('id', { ascending: true })
+            .range(offset, offset + pageSize - 1);
+          if (error) throw error;
+          rows.push(...(data ?? []));
+          if (!data || data.length < pageSize) break;
+        }
+        return [table, rows] as const;
+      }));
+      const blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(),
+        heater, ...Object.fromEntries(collections) }, null, 2)], { type: 'application/json' });
       const link = document.createElement('a'); link.href = URL.createObjectURL(blob);
       link.download = 'showerready-export.json'; link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
@@ -392,7 +403,7 @@ function Settings({ heater, events, busy, action, refresh }: { heater: Heater; e
           {Object.entries(labels).map(([key, value]) => <option key={key} value={key}>{value}</option>)}</select></label>
         <Button disabled={busy}>שמור תצפית חדשה</Button>
       </form></div>
-    <div className="card"><h2>הנתונים שלי</h2><p>אפשר לייצא את הפרופיל, האירועים, התחזיות והפידבק שלך.</p>
+    <div className="card"><h2>הנתונים שלי</h2><p>אפשר לייצא את נתוני הדוד, האירועים, החזרות, התחזיות והדיווחים שלך.</p>
       <Button disabled={busy} onClick={() => void exportData()}>ייצוא JSON</Button>
       <details><summary>מחיקת החשבון וכל הנתונים</summary>
         <p>המחיקה סופית ותסיר את חשבון ההתחברות ואת כל נתוני הדוד. מומלץ לייצא את הנתונים קודם.</p>
