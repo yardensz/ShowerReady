@@ -1,6 +1,6 @@
 /** Deterministic, deliberately conservative two-layer thermal model. Internal energy is Wh. */
 export const WATER_WH_PER_L_C = 1.163;
-export const MODEL_VERSION = '0.1.2';
+export const MODEL_VERSION = '0.1.3';
 /** Approximate share of elapsed shower time with water flowing; self-reported survey mean ~79%. */
 export const SHOWER_FLOW_TIME_SHARE = 0.80;
 export type InitialReport = 'cold' | 'low' | 'some' | 'abundant' | 'unknown';
@@ -82,6 +82,12 @@ export interface Prediction {
   confidence: Confidence;
   reasons: string[];
   trace: { model: string; weatherRetrievedUtc: string; scenarios: number[]; parameters: Parameters };
+}
+export interface HeatingPlanEvaluation {
+  requestedMinutes: number;
+  possibleMinutes: number;
+  sufficientScenarios: number;
+  totalScenarios: number;
 }
 
 const finite = (x: number) => Number.isFinite(x);
@@ -228,6 +234,41 @@ function simulate(t: Tank, p: Parameters, r: PredictionRequest, heatMin: number,
   return state;
 }
 
+function scenariosFor(r: PredictionRequest) {
+  const capacities = r.capacityScenariosL ?? [r.params.capacityL];
+  if (capacities.length < 1 || capacities.length > 5) throw new RangeError('Invalid capacity scenarios');
+  const modes: ('early' | 'late' | 'absent')[] = r.events.some(e => e.endUtc || e.status === 'planned')
+    ? ['early', 'late', 'absent'] : ['early'];
+  const scenarios = capacities.flatMap(capacityL => {
+    const params = { ...r.params, capacityL }; validateParams(params);
+    return initialStates(params, r.report).flatMap(tank => modes.map(mode => ({ tank, params, mode })));
+  });
+  return { capacities, modes, scenarios };
+}
+
+function scenarioSufficient(s: ReturnType<typeof scenariosFor>['scenarios'][number], r: PredictionRequest, heatingMinutes: number) {
+  let state = simulate(s.tank, s.params, r, heatingMinutes, s.mode);
+  for (let i = 0; i < r.showerCount; i++) {
+    const result = shower(state, s.params, r.showerDurationMin,
+      r.targetMs + i * r.showerDurationMin * 60_000);
+    if (result.usableMin < r.showerDurationMin - 0.001) return false;
+    state = result.tank;
+  }
+  return true;
+}
+
+/** Compare a chosen run time against the same scenarios as the conservative forecast. Scenario counts are not probabilities. */
+export function evaluateHeatingPlan(r: PredictionRequest, requestedMinutes: number): HeatingPlanEvaluation {
+  if (!Number.isFinite(requestedMinutes) || requestedMinutes < 0 || requestedMinutes > 240)
+    throw new RangeError('Invalid planned heating duration');
+  validateParams(r.params);
+  const possibleMinutes = Math.min(requestedMinutes, Math.max(0, (r.targetMs - r.nowMs) / 60_000));
+  const { scenarios } = scenariosFor(r);
+  return { requestedMinutes, possibleMinutes,
+    sufficientScenarios: scenarios.filter(s => scenarioSufficient(s, r, possibleMinutes)).length,
+    totalScenarios: scenarios.length };
+}
+
 export function predict(r: PredictionRequest): Prediction {
   validateParams(r.params);
   if (!finite(r.nowMs) || !finite(r.targetMs) || r.targetMs < r.nowMs ||
@@ -238,30 +279,15 @@ export function predict(r: PredictionRequest): Prediction {
     throw new RangeError('Invalid prediction request');
   const ageHours = (r.nowMs - r.weatherRetrievedMs) / 3_600_000;
   if (ageHours > 6 || ageHours < -0.1) throw new Error('Weather is stale');
-  const capacities = r.capacityScenariosL ?? [r.params.capacityL];
-  if (capacities.length < 1 || capacities.length > 5) throw new RangeError('Invalid capacity scenarios');
-  const modes: ('early' | 'late' | 'absent')[] = r.events.some(e => e.endUtc || e.status === 'planned')
-    ? ['early', 'late', 'absent'] : ['early'];
-  const scenarios = capacities.flatMap(capacityL => {
-    const params = { ...r.params, capacityL }; validateParams(params);
-    return initialStates(params, r.report).flatMap(tank => modes.map(mode => ({ tank, params, mode })));
-  });
+  const { capacities, modes, scenarios } = scenariosFor(r);
   const available = scenarios.map(({ tank, params, mode }) =>
     availableMinutes(simulate(tank, params, r, 0, mode), params, r.targetMs));
   const ordered = [...available].sort((a, b) => a - b);
   const requiredMin = r.showerCount * r.showerDurationMin;
   const uncertain = r.report === 'unknown' || capacities.length > 1 || modes.length > 1 ||
     ordered.at(-1)! - ordered[0] > requiredMin;
-  const sufficient = ({ tank, params, mode }: (typeof scenarios)[number], heatingMinutes: number) => {
-    let state = simulate(tank, params, r, heatingMinutes, mode);
-    for (let i = 0; i < r.showerCount; i++) {
-      const result = shower(state, params, r.showerDurationMin,
-        r.targetMs + i * r.showerDurationMin * 60_000);
-      if (result.usableMin < r.showerDurationMin - 0.001) return false;
-      state = result.tank;
-    }
-    return true;
-  };
+  const sufficient = (s: (typeof scenarios)[number], heatingMinutes: number) =>
+    scenarioSufficient(s, r, heatingMinutes);
   const maxHeatingMin = Math.min(240, Math.ceil((r.targetMs - r.nowMs) / 60_000));
   const heatingByScenario = scenarios.map(s => {
     for (let m = 0; m <= maxHeatingMin; m += 10) {
