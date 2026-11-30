@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { availableMinutes, capacityPrior, DEFAULTS, draw, initialStates, predict, shower,
+import { availableMinutes, capacityPrior, DEFAULTS, draw, evaluateHeatingPlan, initialStates, predict, shower,
   storedWh, thermalStep, WATER_WH_PER_L_C } from './engine';
 import type { Tank, WeatherHour } from './engine';
 
@@ -101,5 +101,16 @@ describe('forecast uncertainty and recorded events', () => {
     expect(unknown.heatingRangeMin).toBeLessThan(unknown.heatingRangeMax!);
     expect(unknown.heatingRangeMax).toBe(unknown.heatingMinutes);
     expect(someHotWater.heatingMinutes).toBeLessThan(unknown.heatingMinutes!);
+  });
+  it('compares a shorter heating plan to the exact same scenarios without calling the fraction a probability', () => {
+    const request = { ...base, targetMs: time + 3 * 3_600_000, showerCount: 2 };
+    const conservative = predict(request);
+    const trial = evaluateHeatingPlan(request, 60);
+    const fullyCovered = evaluateHeatingPlan(request, conservative.heatingMinutes!);
+    expect(trial.totalScenarios).toBe(conservative.trace.scenarios.length);
+    expect(trial.sufficientScenarios).toBeLessThan(trial.totalScenarios);
+    expect(fullyCovered.sufficientScenarios).toBe(fullyCovered.totalScenarios);
+    const shortHorizon = evaluateHeatingPlan({ ...request, targetMs: time + 20 * 60_000 }, 60);
+    expect(shortHorizon.possibleMinutes).toBe(20);
   });
 });
