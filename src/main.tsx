@@ -98,7 +98,8 @@ function App() {
             .map(([id, text]) => <Button key={id} className={tab === id ? 'selected' : ''} aria-current={tab === id ? 'page' : undefined}
               onClick={() => setTab(id)}>{text}</Button>)}
         </nav>
-        {tab === 'forecast' && <Forecast heater={heater} events={events} rules={rules} busy={busy} action={action} />}
+        {tab === 'forecast' && <Forecast heater={heater} events={events} rules={rules} busy={busy} action={action}
+          openSettings={() => setTab('settings')} />}
         {tab === 'events' && <Events heater={heater} events={events} rules={rules} busy={busy} action={action} refresh={refresh} />}
         {tab === 'feedback' && <Feedback heater={heater} busy={busy} action={action} />}
         {tab === 'settings' && <Settings heater={heater} busy={busy} action={action} refresh={refresh} />}
@@ -138,11 +139,13 @@ function Onboarding({ userId, busy, save }: { userId: string; busy: boolean; sav
     </form></section>;
 }
 
-function Forecast({ heater, events, rules, busy, action }: { heater: Heater; events: StoredEvent[]; rules: RecurrenceRule[]; busy: boolean;
+function Forecast({ heater, events, rules, busy, action, openSettings }: { heater: Heater; events: StoredEvent[];
+  rules: RecurrenceRule[]; busy: boolean; openSettings: () => void;
   action: (work: () => Promise<void>, success?: string) => Promise<void> }) {
   const [target, setTarget] = useState(israelInputTime(new Date(Date.now() + 60 * 60_000)));
   const [count, setCount] = useState(1);
   const [duration, setDuration] = useState(10);
+  const [includesPauses, setIncludesPauses] = useState(false);
   const [result, setResult] = useState<Prediction | null>(null);
   const [resultTargetMs, setResultTargetMs] = useState<number | null>(null);
   const [weather, setWeather] = useState<WeatherResponse | null>(null);
@@ -155,6 +158,7 @@ function Forecast({ heater, events, rules, busy, action }: { heater: Heater; eve
       const weather = await fetchWeather(heater.city); setWeather(weather);
       const nowMs = Date.now();
       const targetMs = Date.parse(israelTimeToUtc(target));
+      const effectiveDurationMin = includesPauses ? duration * 0.75 : duration;
       const observedMs = Date.parse(heater.state_observed_at);
       const hasRecentObservation = heater.initial_report !== 'unknown' && nowMs - observedMs < 48 * 3_600_000;
       const p = { ...DEFAULTS, capacityL: Number(heater.capacity_l ?? 120),
@@ -167,7 +171,7 @@ function Forecast({ heater, events, rules, busy, action }: { heater: Heater; eve
       const recurring = expandRecurrences(rules, nowMs, targetMs,
         new Set(events.map(e => e.recurrence_occurrence_key).filter((key): key is string => Boolean(key))));
       const prediction = predict({ nowMs, startMs: hasRecentObservation ? observedMs : nowMs,
-        targetMs, showerCount: count, showerDurationMin: duration,
+        targetMs, showerCount: count, showerDurationMin: effectiveDurationMin,
         report: hasRecentObservation ? heater.initial_report : 'unknown', params: p, capacityScenariosL,
         weather: weather.series, weatherRetrievedMs: Date.parse(weather.retrievedAt),
         events: [...events.map(asUsageEvent), ...recurring] });
@@ -176,6 +180,7 @@ function Forecast({ heater, events, rules, busy, action }: { heater: Heater; eve
       const { error } = await db!.from('predictions').insert({ heater_id: heater.id,
         target_at: new Date(targetMs).toISOString(),
         input_snapshot: { createdAt: new Date(nowMs).toISOString(), count, duration,
+          effectiveDurationMin, includesPauses,
           city: heater.city, report: hasRecentObservation ? heater.initial_report : 'unknown',
           observationAt: hasRecentObservation ? heater.state_observed_at : null,
           weather, params: p, capacityScenariosL,
@@ -188,16 +193,24 @@ function Forecast({ heater, events, rules, busy, action }: { heater: Heater; eve
       <label>שעת יעד<input type="datetime-local" required value={target} onChange={e => { setTarget(e.target.value); setResult(null); }} /></label>
       <div className="form-row"><label>מספר מקלחות<input type="number" min="1" max="10" required value={count}
         onChange={e => { setCount(Number(e.target.value)); setResult(null); }} /></label>
-      <label>דקות לכל מקלחת<input type="number" min="1" max="90" required value={duration}
+      <label>{includesPauses ? 'משך כולל בדקות לכל מקלחת' : 'דקות של זרימת מים לכל מקלחת'}<input type="number"
+        min={includesPauses ? '2' : '1'} max="90" required value={duration}
         onChange={e => { setDuration(Number(e.target.value)); setResult(null); }} /></label></div>
+      <label className="choice"><input type="checkbox" checked={includesPauses}
+        onChange={e => { setIncludesPauses(e.target.checked); setResult(null); }} />הזנתי משך כולל הפסקות במים — חשב לפי 75% זמן זרימה</label>
+      <p className="hint">אם כבר הורדת את ההפסקות מהזמן שהזנת, השאר את האפשרות ללא סימון.</p>
       <Button className="primary" disabled={busy}>חשב תחזית</Button>
     </form></div>
     <div className="card outcome" aria-live="polite"><span className="eyebrow">ההערכה שלך</span>
       {result ? <><h2>צפויות להספיק לכ־{Math.round(result.centralMin)} דקות</h2>
-        <p>טווח תרחישים: {Math.round(result.lowerMin)}–{Math.round(result.upperMin)} דקות. היעד שלך: {result.requiredMin} דקות.</p>
+        <p>טווח תרחישים: {Math.round(result.lowerMin)}–{Math.round(result.upperMin)} דקות. היעד שלך: {result.requiredMin} דקות מים זורמים.</p>
         <div className="recommendation">{result.heatingMinutes === null ? 'לא ניתן לבסס זמן חימום שיספיק עד שעת היעד.' :
           result.heatingMinutes === 0 ? 'לפי התרחישים, אין כרגע צורך בחימום חשמלי נוסף.' :
-            `המלצה שמרנית: כ־${result.heatingMinutes} דקות חימום עד שעת היעד. התחלה משוערת: ${localTime(new Date(resultTargetMs! - result.heatingMinutes * 60_000))}.`}</div>
+            `כדי לכסות גם את התרחיש הקר ביותר: עד כ־${result.heatingMinutes} דקות חימום עד שעת היעד. התחלה לפי תרחיש זה: ${localTime(new Date(resultTargetMs! - result.heatingMinutes * 60_000))}.`}</div>
+        {result.heatingRangeMin !== null && result.heatingRangeMax !== null &&
+          result.heatingRangeMin < result.heatingRangeMax && <p className="hint">לפי מצבי המים האפשריים, זמן החימום נע בין {result.heatingRangeMin} ל־{result.heatingRangeMax} דקות. הקצה הגבוה מתאים למצב קר במיוחד; זו אינה מדידה של המצב כעת.</p>}
+        {(heater.initial_report === 'unknown' || Date.now() - Date.parse(heater.state_observed_at) >= 48 * 3_600_000) &&
+          <Button type="button" onClick={openSettings}>עדכון מצב המים כדי לדייק</Button>}
         <p className="muted">רמת הביטחון ראשונית. אין מדידה ישירה של חום המים.</p>
         <details><summary>איך חושבה ההמלצה?</summary>
           <ul>{result.reasons.map(v => <li key={v}>{v}</li>)}</ul>
