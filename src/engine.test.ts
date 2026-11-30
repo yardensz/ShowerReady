@@ -94,4 +94,12 @@ describe('forecast uncertainty and recorded events', () => {
     expect(result.trace.scenarios).toHaveLength(9);
     expect(result.enough).toBeNull();
   });
+  it('exposes the heating range instead of presenting the coldest unknown state as typical', () => {
+    const request = { ...base, targetMs: time + 3 * 3_600_000, showerCount: 2 };
+    const unknown = predict(request);
+    const someHotWater = predict({ ...request, report: 'some' });
+    expect(unknown.heatingRangeMin).toBeLessThan(unknown.heatingRangeMax!);
+    expect(unknown.heatingRangeMax).toBe(unknown.heatingMinutes);
+    expect(someHotWater.heatingMinutes).toBeLessThan(unknown.heatingMinutes!);
+  });
 });
