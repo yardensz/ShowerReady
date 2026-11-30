@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { User } from '@supabase/supabase-js';
-import { capacityPrior, DEFAULTS, MODEL_VERSION, predict } from './engine';
+import { capacityPrior, DEFAULTS, MODEL_VERSION, predict, SHOWER_FLOW_TIME_SHARE } from './engine';
 import type { InitialReport, Prediction } from './engine';
 import { asUsageEvent, CITIES, configured, db, fetchWeather, loadEvents, loadHeater, loadRules } from './data';
 import type { City, Heater, StoredEvent, WeatherResponse } from './data';
@@ -146,6 +146,7 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
   const [count, setCount] = useState(1);
   const [duration, setDuration] = useState(10);
   const [includesPauses, setIncludesPauses] = useState(false);
+  const [reportOverride, setReportOverride] = useState<InitialReport | 'saved'>('saved');
   const [result, setResult] = useState<Prediction | null>(null);
   const [resultTargetMs, setResultTargetMs] = useState<number | null>(null);
   const [weather, setWeather] = useState<WeatherResponse | null>(null);
@@ -158,9 +159,12 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
       const weather = await fetchWeather(heater.city); setWeather(weather);
       const nowMs = Date.now();
       const targetMs = Date.parse(israelTimeToUtc(target));
-      const effectiveDurationMin = includesPauses ? duration * 0.75 : duration;
+      const effectiveDurationMin = includesPauses ? duration * SHOWER_FLOW_TIME_SHARE : duration;
       const observedMs = Date.parse(heater.state_observed_at);
       const hasRecentObservation = heater.initial_report !== 'unknown' && nowMs - observedMs < 48 * 3_600_000;
+      const useSavedReport = reportOverride === 'saved';
+      const report = useSavedReport ? (hasRecentObservation ? heater.initial_report : 'unknown') : reportOverride;
+      const startMs = useSavedReport && hasRecentObservation ? observedMs : nowMs;
       const p = { ...DEFAULTS, capacityL: Number(heater.capacity_l ?? 120),
         heaterW: Number(heater.heater_power_w), collectorAreaM2: Number(heater.collector_area_m2),
         pipeWaitSeconds: Number(heater.pipe_wait_seconds) };
@@ -170,9 +174,9 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
         (heater.household_users_count && heater.household_users_count >= 9 ? [200, 250, 300] : [80, 120, 150]);
       const recurring = expandRecurrences(rules, nowMs, targetMs,
         new Set(events.map(e => e.recurrence_occurrence_key).filter((key): key is string => Boolean(key))));
-      const prediction = predict({ nowMs, startMs: hasRecentObservation ? observedMs : nowMs,
+      const prediction = predict({ nowMs, startMs,
         targetMs, showerCount: count, showerDurationMin: effectiveDurationMin,
-        report: hasRecentObservation ? heater.initial_report : 'unknown', params: p, capacityScenariosL,
+        report, params: p, capacityScenariosL,
         weather: weather.series, weatherRetrievedMs: Date.parse(weather.retrievedAt),
         events: [...events.map(asUsageEvent), ...recurring] });
       if (!heater.capacity_l || heater.capacity_origin !== 'user_known' || heater.shade !== 'none' ||
@@ -180,9 +184,10 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
       const { error } = await db!.from('predictions').insert({ heater_id: heater.id,
         target_at: new Date(targetMs).toISOString(),
         input_snapshot: { createdAt: new Date(nowMs).toISOString(), count, duration,
-          effectiveDurationMin, includesPauses,
-          city: heater.city, report: hasRecentObservation ? heater.initial_report : 'unknown',
-          observationAt: hasRecentObservation ? heater.state_observed_at : null,
+          effectiveDurationMin, includesPauses, flowTimeShare: SHOWER_FLOW_TIME_SHARE,
+          city: heater.city, report, reportOverride,
+          observationAt: useSavedReport && hasRecentObservation ? heater.state_observed_at :
+            report !== 'unknown' ? new Date(nowMs).toISOString() : null,
           weather, params: p, capacityScenariosL,
           events: [...events.map(asUsageEvent), ...recurring] },
         output_snapshot: prediction, model_version: MODEL_VERSION });
@@ -197,8 +202,13 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
         min={includesPauses ? '2' : '1'} max="90" required value={duration}
         onChange={e => { setDuration(Number(e.target.value)); setResult(null); }} /></label></div>
       <label className="choice"><input type="checkbox" checked={includesPauses}
-        onChange={e => { setIncludesPauses(e.target.checked); setResult(null); }} />הזנתי משך כולל הפסקות במים — חשב לפי 75% זמן זרימה</label>
-      <p className="hint">אם כבר הורדת את ההפסקות מהזמן שהזנת, השאר את האפשרות ללא סימון.</p>
+        onChange={e => { setIncludesPauses(e.target.checked); setResult(null); }} />הזנתי משך כולל הפסקות במים — הערך 80% זמן זרימה</label>
+      <p className="hint">80% הוא אומדן ממוצע מדיווח עצמי, לא מדידה שלך. אם כבר הורדת את ההפסקות, השאר ללא סימון.</p>
+      <label>מה מצב המים החמים עכשיו? (אופציונלי)
+        <select value={reportOverride} onChange={e => { setReportOverride(e.target.value as InitialReport | 'saved'); setResult(null); }}>
+          <option value="saved">לפי הדיווח השמור (אם הוא עדכני)</option>
+          {Object.entries(labels).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+        </select></label>
       <Button className="primary" disabled={busy}>חשב תחזית</Button>
     </form></div>
     <div className="card outcome" aria-live="polite"><span className="eyebrow">ההערכה שלך</span>
@@ -209,6 +219,7 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
             `כדי לכסות גם את התרחיש הקר ביותר: עד כ־${result.heatingMinutes} דקות חימום עד שעת היעד. התחלה לפי תרחיש זה: ${localTime(new Date(resultTargetMs! - result.heatingMinutes * 60_000))}.`}</div>
         {result.heatingRangeMin !== null && result.heatingRangeMax !== null &&
           result.heatingRangeMin < result.heatingRangeMax && <p className="hint">לפי מצבי המים האפשריים, זמן החימום נע בין {result.heatingRangeMin} ל־{result.heatingRangeMax} דקות. הקצה הגבוה מתאים למצב קר במיוחד; זו אינה מדידה של המצב כעת.</p>}
+        <p className="hint">מקדם ביטחון מספרי: אין תוספת אחוזית או דקות קבועות. הקצה המחמיר מחושב כך שיספיק בכל {result.trace.scenarios.length} התרחישים שנבדקו. בחירה במצב מים נוכחי יכולה לצמצם את הפער.</p>
         {(heater.initial_report === 'unknown' || Date.now() - Date.parse(heater.state_observed_at) >= 48 * 3_600_000) &&
           <Button type="button" onClick={openSettings}>עדכון מצב המים כדי לדייק</Button>}
         <p className="muted">רמת הביטחון ראשונית. אין מדידה ישירה של חום המים.</p>
