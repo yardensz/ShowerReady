@@ -1,6 +1,6 @@
 /** Deterministic, deliberately conservative two-layer thermal model. Internal energy is Wh. */
 export const WATER_WH_PER_L_C = 1.163;
-export const MODEL_VERSION = '0.1.0';
+export const MODEL_VERSION = '0.1.1';
 export type InitialReport = 'cold' | 'low' | 'some' | 'abundant' | 'unknown';
 export type Confidence = 'low' | 'improving';
 export interface WeatherHour {
@@ -74,6 +74,8 @@ export interface Prediction {
   upperMin: number;
   requiredMin: number;
   heatingMinutes: number | null;
+  heatingRangeMin: number | null;
+  heatingRangeMax: number | null;
   enough: boolean | null;
   confidence: Confidence;
   reasons: string[];
@@ -230,7 +232,7 @@ export function predict(r: PredictionRequest): Prediction {
       r.targetMs - (r.startMs ?? r.nowMs) > 72 * 3_600_000 ||
       (r.startMs !== undefined && (!finite(r.startMs) || r.startMs > r.nowMs ||
         r.nowMs - r.startMs > 48 * 3_600_000)) || !Number.isInteger(r.showerCount) ||
-      r.showerCount < 1 || r.showerCount > 10 || r.showerDurationMin < 1 || r.showerDurationMin > 90)
+      r.showerCount < 1 || r.showerCount > 10 || r.showerDurationMin < 0.25 || r.showerDurationMin > 90)
     throw new RangeError('Invalid prediction request');
   const ageHours = (r.nowMs - r.weatherRetrievedMs) / 3_600_000;
   if (ageHours > 6 || ageHours < -0.1) throw new Error('Weather is stale');
@@ -258,14 +260,26 @@ export function predict(r: PredictionRequest): Prediction {
     }
     return true;
   };
+  const maxHeatingMin = Math.min(240, Math.ceil((r.targetMs - r.nowMs) / 60_000));
+  const heatingByScenario = scenarios.map(s => {
+    for (let m = 0; m <= maxHeatingMin; m += 10) {
+      if (sufficient(s, m)) return m;
+    }
+    return null;
+  });
+  const possibleHeating = heatingByScenario.filter((m): m is number => m !== null);
   let heatingMinutes: number | null = null;
-  for (let m = 0; m <= Math.min(240, Math.ceil((r.targetMs - r.nowMs) / 60_000)); m += 10) {
-    if (scenarios.every(s => sufficient(s, m))) { heatingMinutes = m; break; }
+  if (possibleHeating.length === scenarios.length) {
+    for (let m = Math.max(...possibleHeating); m <= maxHeatingMin; m += 10) {
+      if (scenarios.every(s => sufficient(s, m))) { heatingMinutes = m; break; }
+    }
   }
+  const heatingRangeMin = possibleHeating.length ? Math.min(...possibleHeating) : null;
+  const heatingRangeMax = heatingMinutes;
   const enough = uncertain ? null : scenarios.every(s => sufficient(s, 0));
   return {
     lowerMin: ordered[0], centralMin: ordered[Math.floor(ordered.length / 2)], upperMin: ordered.at(-1)!,
-    requiredMin, heatingMinutes, enough, confidence: 'low',
+    requiredMin, heatingMinutes, heatingRangeMin, heatingRangeMax, enough, confidence: 'low',
     reasons: [uncertain ? 'מצב המים ההתחלתי אינו ידוע דיו; התחזית מציגה תרחישים.' : 'התחזית נשענת על דיווח מצב התחלתי משוער.',
       'משך החימום מחושב בתרחיש השמרני; התרמוסטט ומצב הקולט בפועל עשויים לשנות אותו.',
       'המודל אינו מדידת טמפרטורה, ולא אומת עדיין מול הדוד שלך.'],
