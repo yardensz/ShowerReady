@@ -148,8 +148,8 @@ function HeatingPlanCheck({ request }: { request: PredictionRequest }) {
     <label>בדיקת זמן חימום שאתה שוקל (בדקות)
       <input type="number" min="0" max="240" step="10" value={minutes}
         onChange={e => setMinutes(e.target.value)} /></label>
-    {plan && <p>חימום של {plan.possibleMinutes} דקות עד לשעת היעד יספיק ל־{request.showerCount} המקלחות שהגדרת ב־{plan.sufficientScenarios} מתוך {plan.totalScenarios} תרחישים.
-      {plan.possibleMinutes < plan.requestedMinutes && ' נותר פחות זמן עד שעת היעד מכפי שבחרת.'}
+    {plan && <p>חימום של כ־{Math.round(plan.possibleMinutes)} דקות עד לשעת היעד יספיק ל־{request.showerCount} המקלחות שהגדרת ב־{plan.sufficientScenarios} מתוך {plan.totalScenarios} תרחישים.
+      {plan.possibleMinutes < plan.requestedMinutes - 1 && ' נותר פחות זמן עד שעת היעד מכפי שבחרת.'}
       {' '}התרחישים אינם בעלי הסתברות ידועה; היחס אינו אחוזי הצלחה.</p>}
   </div>;
 }
