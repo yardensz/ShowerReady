@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { User } from '@supabase/supabase-js';
-import { capacityPrior, DEFAULTS, MODEL_VERSION, predict, SHOWER_FLOW_TIME_SHARE } from './engine';
-import type { InitialReport, Prediction } from './engine';
+import { capacityPrior, DEFAULTS, evaluateHeatingPlan, MODEL_VERSION, predict, SHOWER_FLOW_TIME_SHARE } from './engine';
+import type { InitialReport, Prediction, PredictionRequest } from './engine';
 import { asUsageEvent, CITIES, configured, db, fetchWeather, loadEvents, loadHeater, loadRules } from './data';
 import type { City, Heater, StoredEvent, WeatherResponse } from './data';
 import { expandRecurrences, israelInputTime, israelTimeToUtc } from './time';
@@ -139,6 +139,21 @@ function Onboarding({ userId, busy, save }: { userId: string; busy: boolean; sav
     </form></section>;
 }
 
+function HeatingPlanCheck({ request }: { request: PredictionRequest }) {
+  const [minutes, setMinutes] = useState('60');
+  const value = Number(minutes);
+  const valid = minutes.trim() !== '' && Number.isFinite(value) && value >= 0 && value <= 240;
+  const plan = valid ? evaluateHeatingPlan(request, value) : null;
+  return <div className="plan-check">
+    <label>בדיקת זמן חימום שאתה שוקל (בדקות)
+      <input type="number" min="0" max="240" step="10" value={minutes}
+        onChange={e => setMinutes(e.target.value)} /></label>
+    {plan && <p>חימום של {plan.possibleMinutes} דקות עד לשעת היעד יספיק ל־{request.showerCount} המקלחות שהגדרת ב־{plan.sufficientScenarios} מתוך {plan.totalScenarios} תרחישים.
+      {plan.possibleMinutes < plan.requestedMinutes && ' נותר פחות זמן עד שעת היעד מכפי שבחרת.'}
+      {' '}התרחישים אינם בעלי הסתברות ידועה; היחס אינו אחוזי הצלחה.</p>}
+  </div>;
+}
+
 function Forecast({ heater, events, rules, busy, action, openSettings }: { heater: Heater; events: StoredEvent[];
   rules: RecurrenceRule[]; busy: boolean; openSettings: () => void;
   action: (work: () => Promise<void>, success?: string) => Promise<void> }) {
@@ -148,6 +163,7 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
   const [includesPauses, setIncludesPauses] = useState(false);
   const [reportOverride, setReportOverride] = useState<InitialReport | 'saved'>('saved');
   const [result, setResult] = useState<Prediction | null>(null);
+  const [forecastRequest, setForecastRequest] = useState<PredictionRequest | null>(null);
   const [resultTargetMs, setResultTargetMs] = useState<number | null>(null);
   const [weather, setWeather] = useState<WeatherResponse | null>(null);
   return <section className="grid"><div className="card">
@@ -174,11 +190,12 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
         (heater.household_users_count && heater.household_users_count >= 9 ? [200, 250, 300] : [80, 120, 150]);
       const recurring = expandRecurrences(rules, nowMs, targetMs,
         new Set(events.map(e => e.recurrence_occurrence_key).filter((key): key is string => Boolean(key))));
-      const prediction = predict({ nowMs, startMs,
+      const request: PredictionRequest = { nowMs, startMs,
         targetMs, showerCount: count, showerDurationMin: effectiveDurationMin,
         report, params: p, capacityScenariosL,
         weather: weather.series, weatherRetrievedMs: Date.parse(weather.retrievedAt),
-        events: [...events.map(asUsageEvent), ...recurring] });
+        events: [...events.map(asUsageEvent), ...recurring] };
+      const prediction = predict(request);
       if (!heater.capacity_l || heater.capacity_origin !== 'user_known' || heater.shade !== 'none' ||
           heater.cleanliness !== 'normal') prediction.reasons.push('חלק מנתוני הדוד והקולט משוערים או לא ידועים.');
       const { error } = await db!.from('predictions').insert({ heater_id: heater.id,
@@ -193,6 +210,7 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
         output_snapshot: prediction, model_version: MODEL_VERSION });
       if (error) throw error;
       setResultTargetMs(targetMs);
+      setForecastRequest(request);
       setResult(prediction);
     }, 'התחזית נשמרה בחשבון שלך.'); }}>
       <label>שעת יעד<input type="datetime-local" required value={target} onChange={e => { setTarget(e.target.value); setResult(null); }} /></label>
@@ -220,6 +238,7 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
         {result.heatingRangeMin !== null && result.heatingRangeMax !== null &&
           result.heatingRangeMin < result.heatingRangeMax && <p className="hint">לפי מצבי המים האפשריים, זמן החימום נע בין {result.heatingRangeMin} ל־{result.heatingRangeMax} דקות. הקצה הגבוה מתאים למצב קר במיוחד; זו אינה מדידה של המצב כעת.</p>}
         <p className="hint">מקדם ביטחון מספרי: אין תוספת אחוזית או דקות קבועות. הקצה המחמיר מחושב כך שיספיק בכל {result.trace.scenarios.length} התרחישים שנבדקו. בחירה במצב מים נוכחי יכולה לצמצם את הפער.</p>
+        {forecastRequest && <HeatingPlanCheck request={forecastRequest} />}
         {(heater.initial_report === 'unknown' || Date.now() - Date.parse(heater.state_observed_at) >= 48 * 3_600_000) &&
           <Button type="button" onClick={openSettings}>עדכון מצב המים כדי לדייק</Button>}
         <p className="muted">רמת הביטחון ראשונית. אין מדידה ישירה של חום המים.</p>
