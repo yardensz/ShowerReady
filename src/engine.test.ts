@@ -138,4 +138,18 @@ describe('forecast uncertainty and recorded events', () => {
     const fast = predict({ ...request, params: { ...p, showerFlowLMin: 9 } });
     expect(slow.heatingMinutes).toBeLessThan(fast.heatingMinutes!);
   });
+  it('replays a four-day observation and its recorded heating event without treating it as a current report', () => {
+    const startMs = time - 4 * 86_400_000;
+    const longWeather = Array.from({ length: 101 }, (_, i) => ({
+      timestampUtc: new Date(startMs + i * 3_600_000).toISOString(), ambientC: 20, irradianceWm2: 0,
+    }));
+    const request = { ...base, startMs, targetMs: time + 30 * 60_000,
+      report: 'cold' as const, weather: longWeather, events: [{
+        type: 'electric' as const, status: 'assumed' as const,
+        startUtc: new Date(time - 2 * 86_400_000).toISOString(), durationMin: 60,
+      }] };
+    const withHistory = predict(request);
+    const withoutHistory = predict({ ...request, events: [] });
+    expect(withHistory.upperMin).toBeGreaterThan(withoutHistory.upperMin);
+  });
 });

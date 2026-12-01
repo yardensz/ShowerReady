@@ -31,6 +31,11 @@ p { line-height: 1.7; color: #35515e; }
 .plan-check { background: #fff; border: 1px solid #cde2da; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
 .plan-check input { max-width: 160px; }
 .plan-check p { margin-bottom: 0; }
+.recent-history { border-top: 1px solid #d3e0de; margin-top: .8rem; padding-top: 1rem; }
+.recent-history > label { margin: .6rem 0; }
+.history-day { background: #f7faf8; border: 1px solid #dbe6e3; border-radius: 12px; padding: 1rem; margin: 1rem 0; }
+.history-day h3 { margin: 0 0 .8rem; font-size: 1rem; }
+.history-day .form-row, .history-day > label { margin-top: .7rem; }
 .notice { background: #e6f2f5; border: 1px solid #b1d5d9; border-radius: 12px; padding: .8rem 1rem; margin-bottom: 1rem; }
 .muted, .hint, .empty { color: #58717b; font-size: .9rem; }
 .hint { padding: .4rem .8rem; border-right: 3px solid #db9a4b; }

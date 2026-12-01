@@ -3,16 +3,18 @@ import { createRoot } from 'react-dom/client';
 import type { User } from '@supabase/supabase-js';
 import { capacityPrior, DEFAULTS, evaluateHeatingPlan, MODEL_VERSION, predict, SHOWER_FLOW_TIME_SHARE } from './engine';
 import type { InitialReport, Prediction, PredictionRequest } from './engine';
-import { asUsageEvent, CITIES, configured, db, fetchWeather, loadEvents, loadHeater, loadRules } from './data';
+import { approximateLocation, asUsageEvent, CITIES, configured, db, fetchWeather, loadEvents, loadHeater, loadRules } from './data';
 import type { City, Heater, StoredEvent, WeatherResponse } from './data';
 import { expandRecurrences, israelInputTime, israelTimeToUtc } from './time';
 import type { RecurrenceRule } from './time';
+import { buildHistory, newHistoryDay, recentLocalDates } from './history';
+import type { HistoryDay } from './history';
 import './style.css';
 
 type Tab = 'forecast' | 'events' | 'feedback' | 'settings';
 const labels: Record<InitialReport, string> = {
   cold: 'אין כרגע מים חמים שימושיים', low: 'מעט מים חמים',
-  some: 'מספיק לכמה מקלחות', abundant: 'נראה שיש הרבה מים חמים', unknown: 'לא יודע / לא בדקתי',
+  some: 'יש מים חמים בכמות בינונית', abundant: 'נראה שיש הרבה מים חמים', unknown: 'לא יודע / לא בדקתי',
 };
 const feedbackLabels = {
   cold_at_start: 'קרים כבר בהתחלה', ran_out_midway: 'נגמרו באמצע',
@@ -27,6 +29,96 @@ const localTime = (d: Date) => new Intl.DateTimeFormat('he-IL', {
 function errorText(error: unknown) { return error instanceof Error ? error.message : 'אירעה שגיאה. נסו שוב.'; }
 function Button({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
   return <button {...props}>{children}</button>;
+}
+function parseOptionalLocation(lat: string, lon: string) {
+  if (!lat && !lon) return null;
+  if (!lat || !lon) throw new Error('יש להזין גם קו רוחב וגם קו אורך, או להשאיר את שניהם ריקים.');
+  return approximateLocation(Number(lat), Number(lon));
+}
+function LocationFields({ lat, lon, onLat, onLon }: {
+  lat: string; lon: string; onLat: (value: string) => void; onLon: (value: string) => void;
+}) {
+  const [error, setError] = useState('');
+  return <fieldset><legend>מיקום מקורב (אופציונלי)</legend>
+    <p className="hint">אפשר להישאר עם מרכז העיר, או לשמור נקודה מעוגלת לכ־0.01 מעלות (בערך קילומטר). תחזית מזג האוויר עדיין אזורית ולא מדידה על הגג.</p>
+    <div className="form-row">
+      <label>קו רוחב<input type="number" step="0.01" min="29" max="34" value={lat} onChange={e => onLat(e.target.value)} placeholder="32.79" /></label>
+      <label>קו אורך<input type="number" step="0.01" min="34" max="36" value={lon} onChange={e => onLon(e.target.value)} placeholder="34.99" /></label>
+    </div>
+    <Button type="button" onClick={() => {
+      setError('');
+      if (!navigator.geolocation) { setError('המכשיר אינו מאפשר קבלת מיקום. אפשר להזין קואורדינטות ידנית.'); return; }
+      navigator.geolocation.getCurrentPosition(position => {
+        try {
+          const loc = approximateLocation(position.coords.latitude, position.coords.longitude);
+          onLat(String(loc.latitude)); onLon(String(loc.longitude));
+        } catch (e) { setError(errorText(e)); }
+      }, () => setError('לא התקבל מיקום מהמכשיר. אפשר להזין קואורדינטות ידנית.'),
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 600000 });
+    }}>השתמש במיקום מקורב מהמכשיר</Button>
+    {error && <p role="status">{error}</p>}
+  </fieldset>;
+}
+function RecentHistoryFields({ days, onChange }: { days: HistoryDay[]; onChange: (days: HistoryDay[]) => void }) {
+  const setDay = (date: string, update: Partial<HistoryDay>) =>
+    onChange(days.map(day => day.date === date ? { ...day, ...update } : day));
+  return <fieldset className="recent-history"><legend>ימים אחרונים (אופציונלי)</legend>
+    <p className="hint">אפשר להוסיף עד ארבעה ימים. שדות שאינך זוכר נשארים ריקים. רק דיווח על מצב המים בשעה ידועה יכול לשמש נקודת התחלה לחיזוי; מקלחות וחימום מאז ישפרו אותו אם דווחו כולם.</p>
+    <label>כמה ימים להזין?<select value={days.length} onChange={e => {
+      onChange(recentLocalDates(Number(e.target.value)).map(date => days.find(day => day.date === date) ?? newHistoryDay(date)));
+    }}>{[0,1,2,3,4].map(value => <option key={value} value={value}>{value === 0 ? 'ללא היסטוריה' : `${value} ימים`}</option>)}</select></label>
+    {days.map(day => <div className="history-day" key={day.date}>
+      <h3>{new Intl.DateTimeFormat('he-IL', { timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long' }).format(new Date(`${day.date}T12:00:00Z`))}</h3>
+      <div className="form-row"><label>מספר מקלחות<select value={day.showers} onChange={e => setDay(day.date, { showers: e.target.value })}>
+        <option value="">לא זוכר</option>{[0,1,2,3,4].map(n => <option key={n} value={n}>{n}</option>)}
+      </select></label>
+      {Number(day.showers) > 0 && <label>שעת המקלחת הראשונה בערך<input type="time" value={day.showerTime} onChange={e => setDay(day.date, { showerTime: e.target.value })} /></label>}</div>
+      {Number(day.showers) > 0 && <label>דקות זרימת מים לכל מקלחת (הערכה)<input type="number" min="1" max="90" value={day.showerMinutes} onChange={e => setDay(day.date, { showerMinutes: e.target.value })} /></label>}
+      <div className="form-row"><label>דקות חימום חשמלי באותו יום<input type="number" min="0" max="240" placeholder="לא זוכר" value={day.heatingMinutes} onChange={e => setDay(day.date, { heatingMinutes: e.target.value })} /></label>
+      {Number(day.heatingMinutes) > 0 && <label>תחילת החימום בערך<input type="time" value={day.heatingTime} onChange={e => setDay(day.date, { heatingTime: e.target.value })} /></label>}</div>
+      <div className="form-row"><label>ידוע מה היה מצב המים בשעה מסוימת?<select value={day.waterReport} onChange={e => setDay(day.date, { waterReport: e.target.value as InitialReport })}>
+        {Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select></label>
+      {day.waterReport !== 'unknown' && <label>שעת הדיווח בערך<input type="time" value={day.reportTime} onChange={e => setDay(day.date, { reportTime: e.target.value })} /></label>}</div>
+    </div>)}
+  </fieldset>;
+}
+
+async function saveRecentHistory(heater: Pick<Heater, 'id' | 'initial_report' | 'state_observed_at'>, days: HistoryDay[]) {
+  const { events, observations } = buildHistory(days);
+  for (const day of days) {
+    const prefix = `history:${day.date}:`;
+    const wanted = events.filter(event => event.recurrence_occurrence_key.startsWith(prefix));
+    const { data: existing, error: readError } = await db!.from('usage_events')
+      .select('id,recurrence_occurrence_key,status').eq('heater_id', heater.id).eq('source', 'import')
+      .like('recurrence_occurrence_key', `${prefix}%`);
+    if (readError) throw readError;
+    const wantedKeys = new Set(wanted.map(event => event.recurrence_occurrence_key));
+    if ((existing ?? []).some(event => event.status !== 'skipped' && !wantedKeys.has(event.recurrence_occurrence_key)))
+      throw new Error(`קיימים כבר אירועים מיובאים בתאריך ${day.date}. אפשר לבטל את המיותרים ברשימת האירועים לפני יבוא מחדש.`);
+    const cancelledKeys = new Set((existing ?? []).filter(event => event.status === 'skipped').map(event => event.recurrence_occurrence_key));
+    const toSave = wanted.filter(event => !cancelledKeys.has(event.recurrence_occurrence_key));
+    if (toSave.length) {
+      const { error } = await db!.from('usage_events').upsert(toSave.map(event => ({ ...event, heater_id: heater.id })),
+        { onConflict: 'heater_id,recurrence_occurrence_key' });
+      if (error) throw error;
+    }
+  }
+  for (const observation of observations) {
+    const { data: existing, error: readError } = await db!.from('initial_state_observations')
+      .select('id').eq('heater_id', heater.id).eq('observed_at', observation.observed_at).limit(1);
+    if (readError) throw readError;
+    const query = existing?.length ? db!.from('initial_state_observations').update({ report: observation.report }).eq('id', existing[0].id) :
+      db!.from('initial_state_observations').insert({ heater_id: heater.id, ...observation });
+    const { error } = await query;
+    if (error) throw error;
+  }
+  const latest = observations.sort((a,b) => Date.parse(b.observed_at) - Date.parse(a.observed_at))[0];
+  if (latest && (heater.initial_report === 'unknown' || Date.parse(latest.observed_at) > Date.parse(heater.state_observed_at))) {
+    const { error } = await db!.from('heater_systems').update({ initial_report: latest.report,
+      state_observed_at: latest.observed_at }).eq('id', heater.id);
+    if (error) throw error;
+  }
 }
 
 function App() {
@@ -90,9 +182,13 @@ function App() {
             options: { redirectTo: window.location.origin } }); if (error) throw error;
         }, '')}>כניסה עם Google</Button>
         <p className="muted">ההערכה אינה מדידה של הדוד. דיווחים שלך ישפרו את ההבנה לאורך זמן.</p>
-      </section> : !heater ? <Onboarding userId={user.id} busy={busy} save={async value =>
-        action(async () => { const { error } = await db!.from('heater_systems').insert(value);
-          if (error) throw error; await refresh(); }, '')} /> : <>
+      </section> : !heater ? <Onboarding userId={user.id} busy={busy} save={async (value, days) =>
+        action(async () => {
+          const { data, error } = await db!.from('heater_systems').insert(value)
+            .select('id,initial_report,state_observed_at').single();
+          if (error) throw error;
+          try { await saveRecentHistory(data, days); } finally { await refresh(); }
+        }, '')} /> : <>
         <nav className="tabs" aria-label="ניווט ראשי">
           {([['forecast','תחזית'],['events','אירועים'],['feedback','פידבק וכיול'],['settings','הגדרות']] as const)
             .map(([id, text]) => <Button key={id} className={tab === id ? 'selected' : ''} aria-current={tab === id ? 'page' : undefined}
@@ -108,22 +204,33 @@ function App() {
   </div>;
 }
 
-function Onboarding({ userId, busy, save }: { userId: string; busy: boolean; save: (value: object) => Promise<void> }) {
+function Onboarding({ userId, busy, save }: { userId: string; busy: boolean;
+  save: (value: object, days: HistoryDay[]) => Promise<void> }) {
   const [city, setCity] = useState<City>('haifa');
   const [people, setPeople] = useState('');
   const [capacity, setCapacity] = useState('');
   const [report, setReport] = useState<InitialReport>('unknown');
+  const [lat, setLat] = useState('');
+  const [lon, setLon] = useState('');
+  const [days, setDays] = useState<HistoryDay[]>([]);
+  const [locationError, setLocationError] = useState('');
   const prior = capacityPrior(people ? Number(people) : null);
   return <section className="card narrow"><span className="eyebrow">מתחילים</span><h1>נכיר את הדוד שלך</h1>
     <p>אפשר להתחיל גם כשלא יודעים את גודל הדוד. הצעה לפי מספר אנשים היא ניחוש לגבי גודל הדוד שהותקן, ולא מדידה או תחזית צריכה.</p>
-    <form onSubmit={e => { e.preventDefault(); void save({ owner_user_id: userId, city,
+    <form onSubmit={e => { e.preventDefault(); let location;
+      try { location = parseOptionalLocation(lat, lon); setLocationError(''); }
+      catch (error) { setLocationError(errorText(error)); return; }
+      void save({ owner_user_id: userId, city,
+      latitude_approx: location?.latitude ?? null, longitude_approx: location?.longitude ?? null,
       household_users_count: people ? Number(people) : null,
       capacity_l: capacity ? Number(capacity) : prior.liters,
       capacity_origin: capacity ? 'user_known' : prior.liters ? 'household_prior' : 'unknown',
-      initial_report: report, state_observed_at: new Date().toISOString() }); }}>
+      initial_report: report, state_observed_at: new Date().toISOString() }, days); }}>
       <label>יישוב מקורב<select value={city} onChange={e => setCity(e.target.value as City)}>
         {Object.entries(CITIES).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
       </select></label>
+      <LocationFields lat={lat} lon={lon} onLat={setLat} onLon={setLon} />
+      {locationError && <p role="alert">{locationError}</p>}
       <label>כמה אנשים משתמשים בדרך כלל במים חמים בבית? (אופציונלי)
         <input type="number" min="1" max="30" value={people} onChange={e => setPeople(e.target.value)} /></label>
       <label>נפח הדוד בליטרים, אם ידוע (אופציונלי)
@@ -135,6 +242,7 @@ function Onboarding({ userId, busy, save }: { userId: string; busy: boolean; sav
         <select value={report} onChange={e => setReport(e.target.value as InitialReport)}>
           {Object.entries(labels).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
         </select></label>
+      <RecentHistoryFields days={days} onChange={setDays} />
       <Button type="submit" className="primary" disabled={busy}>שמירה והמשך</Button>
     </form></section>;
 }
@@ -162,7 +270,9 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
   const [duration, setDuration] = useState(10);
   const [includesPauses, setIncludesPauses] = useState(false);
   const [reportOverride, setReportOverride] = useState<InitialReport | 'saved'>('saved');
-  const [completeToday, setCompleteToday] = useState(false);
+  const [historyDaysToUse, setHistoryDaysToUse] = useState(0);
+  const [completeHistory, setCompleteHistory] = useState(false);
+  const [completeSinceReport, setCompleteSinceReport] = useState(false);
   const [result, setResult] = useState<Prediction | null>(null);
   const [forecastRequest, setForecastRequest] = useState<PredictionRequest | null>(null);
   const [resultTargetMs, setResultTargetMs] = useState<number | null>(null);
@@ -173,18 +283,24 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
     <form onSubmit={e => { e.preventDefault(); void action(async () => {
       setResult(null);
       if (heater.configuration_type === 'other') throw new Error('המודל אינו תומך בתצורת דוד זו.');
-      const weather = await fetchWeather(heater.city); setWeather(weather);
+      const weather = await fetchWeather(heater.city, heater.latitude_approx !== null && heater.longitude_approx !== null ?
+        { latitude: Number(heater.latitude_approx), longitude: Number(heater.longitude_approx) } : null); setWeather(weather);
       const nowMs = Date.now();
       const targetMs = Date.parse(israelTimeToUtc(target));
       const effectiveDurationMin = includesPauses ? duration * SHOWER_FLOW_TIME_SHARE : duration;
       const observedMs = Date.parse(heater.state_observed_at);
-      const hasRecentObservation = heater.initial_report !== 'unknown' && nowMs - observedMs < 48 * 3_600_000;
+      const reportAge = nowMs - observedMs;
+      const hasStoredReport = heater.initial_report !== 'unknown' && reportAge >= 0 && reportAge < 5 * 86_400_000;
       const useSavedReport = reportOverride === 'saved';
-      const report = useSavedReport ? (hasRecentObservation ? heater.initial_report : 'unknown') : reportOverride;
-      const useTodayHistory = completeToday && report === 'unknown';
-      const midnightLocal = `${israelInputTime(new Date(nowMs)).slice(0, 10)}T00:00`;
-      const startMs = useSavedReport && hasRecentObservation ? observedMs :
-        useTodayHistory ? Date.parse(israelTimeToUtc(midnightLocal)) : nowMs;
+      const useStoredReport = useSavedReport && hasStoredReport && (reportAge < 20 * 60_000 || completeSinceReport);
+      const report = useSavedReport ? (useStoredReport ? heater.initial_report : 'unknown') : reportOverride;
+      const useHistory = completeHistory && historyDaysToUse > 0 && report === 'unknown' &&
+        (reportOverride === 'unknown' || !hasStoredReport);
+      const firstDate = historyDaysToUse > 1 ? recentLocalDates(historyDaysToUse - 1, new Date(nowMs)).at(-1)! :
+        israelInputTime(new Date(nowMs)).slice(0, 10);
+      const midnightLocal = `${firstDate}T00:00`;
+      const startMs = useStoredReport ? observedMs :
+        useHistory ? Date.parse(israelTimeToUtc(midnightLocal)) : nowMs;
       const p = { ...DEFAULTS, capacityL: Number(heater.capacity_l ?? 120),
         heaterW: Number(heater.heater_power_w), collectorAreaM2: Number(heater.collector_area_m2),
         pipeWaitSeconds: Number(heater.pipe_wait_seconds),
@@ -207,9 +323,11 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
         target_at: new Date(targetMs).toISOString(),
         input_snapshot: { createdAt: new Date(nowMs).toISOString(), count, duration,
           effectiveDurationMin, includesPauses, flowTimeShare: SHOWER_FLOW_TIME_SHARE,
-          city: heater.city, report, reportOverride,
-          completeToday: useTodayHistory, historyStartAt: useTodayHistory ? new Date(startMs).toISOString() : null,
-          observationAt: useSavedReport && hasRecentObservation ? heater.state_observed_at :
+          city: heater.city, latitudeApprox: heater.latitude_approx, longitudeApprox: heater.longitude_approx,
+          report, reportOverride,
+          completeHistory: useHistory, completeSinceReport: useStoredReport && completeSinceReport,
+          historyStartAt: useHistory ? new Date(startMs).toISOString() : null,
+          observationAt: useStoredReport ? heater.state_observed_at :
             report !== 'unknown' ? new Date(nowMs).toISOString() : null,
           weather, params: p, capacityScenariosL,
           events: [...events.map(asUsageEvent), ...recurring] },
@@ -233,11 +351,23 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
           <option value="saved">לפי הדיווח השמור (אם הוא עדכני)</option>
           {Object.entries(labels).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
         </select></label>
+      {reportOverride === 'saved' && heater.initial_report !== 'unknown' &&
+        Date.now() - Date.parse(heater.state_observed_at) >= 20 * 60_000 &&
+        Date.now() - Date.parse(heater.state_observed_at) < 5 * 86_400_000 && <>
+        <label className="choice"><input type="checkbox" checked={completeSinceReport}
+          onChange={e => { setCompleteSinceReport(e.target.checked); setResult(null); }} />כל השימושים במים חמים מאז הדיווח ב־{localTime(new Date(heater.state_observed_at))} רשומים ב״אירועים״ (או שלא היו)</label>
+        <p className="hint">רק אם זה נכון נוכל להתחיל את החישוב מהדיווח הישן ולשקלל את מזג האוויר שעבר מאז.</p>
+      </>}
       {(reportOverride === 'unknown' || (reportOverride === 'saved' &&
-        (heater.initial_report === 'unknown' || Date.now() - Date.parse(heater.state_observed_at) >= 48 * 3_600_000))) && <>
-        <label className="choice"><input type="checkbox" checked={completeToday}
-          onChange={e => { setCompleteToday(e.target.checked); setResult(null); }} />כל השימושים במים חמים מאז חצות רשומים ב״אירועים״ (או שלא היה שימוש)</label>
-        <p className="hint">אם זה נכון, נחבר גם את השמש שהייתה היום לפני החישוב. אם אינך בטוח כמה מים נוצלו, השאר ללא סימון.</p>
+        (heater.initial_report === 'unknown' || Date.now() - Date.parse(heater.state_observed_at) >= 5 * 86_400_000))) && <>
+        <label>כמה ימים אחורה להשתמש באירועים ובשמש? (אופציונלי)
+          <select value={historyDaysToUse} onChange={e => { setHistoryDaysToUse(Number(e.target.value)); setResult(null); }}>
+            <option value={0}>רק מעכשיו</option>
+            {[1,2,3,4,5].map(n => <option key={n} value={n}>{n === 1 ? 'מהבוקר' : `${n} ימים כולל היום`}</option>)}
+          </select></label>
+        {historyDaysToUse > 0 && <label className="choice"><input type="checkbox" checked={completeHistory}
+          onChange={e => { setCompleteHistory(e.target.checked); setResult(null); }} />כל השימושים במים חמים בתקופה שנבחרה רשומים ב״אירועים״ (או שלא היה שימוש)</label>}
+        <p className="hint">נשתמש בשמש ובהיסטוריה רק אם כל השימושים מאז תחילת התקופה ידועים. אם חסרות מקלחות או שאינך בטוח, השאר ללא סימון.</p>
       </>}
       <Button className="primary" disabled={busy}>חשב תחזית</Button>
     </form></div>
@@ -251,12 +381,13 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
           result.heatingRangeMin < result.heatingRangeMax && <p className="hint">לפי מצבי המים האפשריים, זמן החימום נע בין {result.heatingRangeMin} ל־{result.heatingRangeMax} דקות. הקצה הגבוה מתאים למצב קר במיוחד; זו אינה מדידה של המצב כעת.</p>}
         <p className="hint">מקדם ביטחון מספרי: אין תוספת אחוזית או דקות קבועות. הקצה המחמיר מחושב כך שיספיק בכל {result.trace.scenarios.length} התרחישים שנבדקו. בחירה במצב מים נוכחי יכולה לצמצם את הפער.</p>
         {forecastRequest && <HeatingPlanCheck request={forecastRequest} />}
-        {(heater.initial_report === 'unknown' || Date.now() - Date.parse(heater.state_observed_at) >= 48 * 3_600_000) &&
+        {(heater.initial_report === 'unknown' || Date.now() - Date.parse(heater.state_observed_at) >= 5 * 86_400_000) &&
           <Button type="button" onClick={openSettings}>עדכון מצב המים כדי לדייק</Button>}
         <p className="muted">רמת הביטחון ראשונית. אין מדידה ישירה של חום המים.</p>
         <details><summary>איך חושבה ההמלצה?</summary>
           <ul>{result.reasons.map(v => <li key={v}>{v}</li>)}</ul>
-          <p>מזג אוויר מ־{weather && localTime(new Date(weather.retrievedAt))}. הקרינה היא למשטח אופקי באזור {CITIES[heater.city]}, ולא מדידה על הקולט.</p>
+          <p>מזג אוויר מ־{weather && localTime(new Date(weather.retrievedAt))}. הקרינה היא למשטח אופקי באזור {CITIES[heater.city]}{weather?.latitudeApprox !== undefined ? ` (${weather.latitudeApprox}, ${weather.longitudeApprox})` : ''}, ולא מדידה על הקולט.
+            {weather?.gridLatitude !== undefined && weather?.gridLongitude !== undefined && ` תא התחזית של הספק: ${weather.gridLatitude.toFixed(2)}, ${weather.gridLongitude.toFixed(2)}.`}</p>
           <p>מודל {result.trace.model}; דוד {heater.capacity_l ?? 'לא ידוע'} ל׳ ({heater.capacity_origin === 'user_known' ? 'ידוע' : 'משוער'}), גוף חימום {heater.heater_power_w} W, זרימת מקלחת {heater.shower_flow_l_min ?? DEFAULTS.showerFlowLMin} ל׳ לדקה.</p>
           {forecastRequest && forecastRequest.startMs !== forecastRequest.nowMs &&
             <p>החישוב מתחיל ב־{localTime(new Date(forecastRequest.startMs!))} ומתחשב בשמש ובאירועים המדווחים מאז.</p>}
@@ -274,6 +405,7 @@ function Events({ heater, events, rules, busy, action, refresh }: { heater: Heat
   const [repeatTime, setRepeatTime] = useState('19:00');
   const [repeatEnd, setRepeatEnd] = useState('20:00');
   const [weekdays, setWeekdays] = useState([0,1,2,3,4,5,6]);
+  const [historyDays, setHistoryDays] = useState<HistoryDay[]>([]);
   return <section className="grid"><div className="card"><h1>דיווח או תכנון אירוע</h1>
     <p>דיווח מאושר על מקלחת או חימום משפיע על החיזוי. אירוע מתוכנן מוצג כתרחיש עתידי.</p>
     <form onSubmit={e => { e.preventDefault(); void action(async () => {
@@ -296,7 +428,7 @@ function Events({ heater, events, rules, busy, action, refresh }: { heater: Heat
     <div className="card"><h2>האירועים שלי</h2>
       {events.length === 0 ? <p className="empty">עדיין אין אירועים.</p> : <ul className="event-list">{events.map(e =>
         <li key={e.id}><div><strong>{e.type === 'shower' ? 'מקלחת' : e.type === 'electric' ? 'חימום חשמלי' : 'שימוש אחר'}</strong>
-          <small>{localTime(new Date(e.window_start_utc))} · {e.duration_min} דקות · {e.status === 'confirmed' ? 'בוצע' : e.status === 'skipped' ? 'בוטל' : 'מתוכנן'}</small></div>
+          <small>{localTime(new Date(e.window_start_utc))} · {e.duration_min} דקות · {e.status === 'confirmed' ? 'בוצע' : e.status === 'skipped' ? 'בוטל' : e.status === 'assumed' ? 'משוער' : 'מתוכנן'}</small></div>
           {e.status !== 'skipped' && <Button className="text-button" disabled={busy} onClick={() => void action(async () => {
             const { error } = await db!.from('usage_events').update({ status: 'skipped' }).eq('id', e.id);
             if (error) throw error; await refresh();
@@ -321,6 +453,14 @@ function Events({ heater, events, rules, busy, action, refresh }: { heater: Heat
             const { error } = await db!.from('recurrence_rules').delete().eq('id', rule.id);
             if (error) throw error; await refresh();
           }, 'החזרה הוסרה.')}>הסר</Button></li>)}</ul>}
+      </details>
+      <details><summary>הוסף מידע מימים קודמים</summary>
+        <form onSubmit={e => { e.preventDefault(); void action(async () => {
+          await saveRecentHistory(heater, historyDays); await refresh();
+        }, 'הימים הקודמים נשמרו. לחיזוי מתוך תצפית ישנה יש לאשר שכל השימושים מאז דווחו.'); }}>
+          <RecentHistoryFields days={historyDays} onChange={setHistoryDays} />
+          <Button disabled={busy || historyDays.length === 0}>שמור ימים קודמים</Button>
+        </form>
       </details>
     </div></section>;
 }
@@ -400,6 +540,8 @@ function Settings({ heater, busy, action, refresh }: { heater: Heater; busy: boo
   const [collector, setCollector] = useState(String(heater.collector_area_m2));
   const [pipe, setPipe] = useState(String(heater.pipe_wait_seconds));
   const [flow, setFlow] = useState(String(heater.shower_flow_l_min ?? DEFAULTS.showerFlowLMin));
+  const [lat, setLat] = useState(heater.latitude_approx === null ? '' : String(heater.latitude_approx));
+  const [lon, setLon] = useState(heater.longitude_approx === null ? '' : String(heater.longitude_approx));
   const [report, setReport] = useState<InitialReport>('unknown');
   const [shade, setShade] = useState(heater.shade);
   const [cleanliness, setCleanliness] = useState(heater.cleanliness);
@@ -432,8 +574,10 @@ function Settings({ heater, busy, action, refresh }: { heater: Heater; busy: boo
   return <section className="grid"><div className="card"><h1>הגדרות הדוד</h1>
     <p>הנתונים שהזנת בעצמך נשמרים בנפרד מהערכות המערכת. דיווח חדש על מצב המים מעגן את החיזוי מכאן והלאה.</p>
     <form onSubmit={e => { e.preventDefault(); void action(async () => {
+      const location = parseOptionalLocation(lat, lon);
       const updated = { capacity_l: capacity ? Number(capacity) : null,
         capacity_origin: capacity ? 'user_known' : 'unknown',
+        latitude_approx: location?.latitude ?? null, longitude_approx: location?.longitude ?? null,
         heater_power_w: Number(power), collector_area_m2: Number(collector),
         pipe_wait_seconds: Number(pipe), shower_flow_l_min: Number(flow),
         shade, cleanliness, configuration_type: configuration };
@@ -442,6 +586,7 @@ function Settings({ heater, busy, action, refresh }: { heater: Heater; busy: boo
       await refresh();
     }); }}>
       <label>נפח ידוע בליטרים<input type="number" min="20" max="2000" value={capacity} onChange={e => setCapacity(e.target.value)} /></label>
+      <LocationFields lat={lat} lon={lon} onLat={setLat} onLon={setLon} />
       <div className="form-row"><label>הספק גוף חימום (W)<input type="number" min="0" max="10000" value={power} onChange={e => setPower(e.target.value)} /></label>
       <label>שטח קולט משוער (מ״ר)<input type="number" step="0.1" min="0" max="20" value={collector} onChange={e => setCollector(e.target.value)} /></label></div>
       <label>זרימת המקלחת (ליטרים לדקה)<input type="number" step="0.1" min="1" max="30" required value={flow} onChange={e => setFlow(e.target.value)} /></label>

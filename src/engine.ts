@@ -1,6 +1,6 @@
 /** Deterministic, deliberately conservative two-layer thermal model. Internal energy is Wh. */
 export const WATER_WH_PER_L_C = 1.163;
-export const MODEL_VERSION = '0.1.4';
+export const MODEL_VERSION = '0.1.5';
 /** Approximate share of elapsed shower time with water flowing; self-reported survey mean ~79%. */
 export const SHOWER_FLOW_TIME_SHARE = 0.80;
 export type InitialReport = 'cold' | 'low' | 'some' | 'abundant' | 'unknown';
@@ -191,7 +191,13 @@ export function initialStates(p: Parameters, report: InitialReport): Tank[] {
 
 /** Open-Meteo irradiance represents the preceding hour's mean. */
 export function weatherAt(weather: WeatherHour[], ms: number): WeatherHour | null {
-  const next = weather.find(w => Date.parse(w.timestampUtc) >= ms);
+  let first = 0, last = weather.length;
+  while (first < last) {
+    const middle = Math.floor((first + last) / 2);
+    if (Date.parse(weather[middle].timestampUtc) < ms) first = middle + 1;
+    else last = middle;
+  }
+  const next = weather[first];
   return next && Date.parse(next.timestampUtc) - ms <= 3_600_000 ? next : null;
 }
 
@@ -237,8 +243,9 @@ function simulate(t: Tank, p: Parameters, r: PredictionRequest, heatMin: number,
 function scenariosFor(r: PredictionRequest) {
   const capacities = r.capacityScenariosL ?? [r.params.capacityL];
   if (capacities.length < 1 || capacities.length > 5) throw new RangeError('Invalid capacity scenarios');
-  const modes: ('early' | 'late' | 'absent')[] = r.events.some(e => e.endUtc || e.status === 'planned')
-    ? ['early', 'late', 'absent'] : ['early'];
+  const modes: ('early' | 'late' | 'absent')[] = ['early'];
+  if (r.events.some(e => e.endUtc)) modes.push('late');
+  if (r.events.some(e => e.status === 'planned')) modes.push('absent');
   const scenarios = capacities.flatMap(capacityL => {
     const params = { ...r.params, capacityL }; validateParams(params);
     return initialStates(params, r.report).flatMap(tank => modes.map(mode => ({ tank, params, mode })));
@@ -272,9 +279,10 @@ export function evaluateHeatingPlan(r: PredictionRequest, requestedMinutes: numb
 export function predict(r: PredictionRequest): Prediction {
   validateParams(r.params);
   if (!finite(r.nowMs) || !finite(r.targetMs) || r.targetMs < r.nowMs ||
-      r.targetMs - (r.startMs ?? r.nowMs) > 72 * 3_600_000 ||
+      r.targetMs - r.nowMs > 72 * 3_600_000 ||
+      r.targetMs - (r.startMs ?? r.nowMs) > 8 * 86_400_000 ||
       (r.startMs !== undefined && (!finite(r.startMs) || r.startMs > r.nowMs ||
-        r.nowMs - r.startMs > 48 * 3_600_000)) || !Number.isInteger(r.showerCount) ||
+        r.nowMs - r.startMs > 5 * 86_400_000)) || !Number.isInteger(r.showerCount) ||
       r.showerCount < 1 || r.showerCount > 10 || r.showerDurationMin < 0.25 || r.showerDurationMin > 90)
     throw new RangeError('Invalid prediction request');
   const ageHours = (r.nowMs - r.weatherRetrievedMs) / 3_600_000;

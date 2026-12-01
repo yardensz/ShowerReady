@@ -22,18 +22,26 @@ export default {
     const city = url.searchParams.get('city');
     if (!city || !(city in CITIES)) return json({ error: 'Unknown city' }, 400);
     const place = CITIES[city as keyof typeof CITIES];
-    const cacheKey = new Request(`${url.origin}/api/weather?city=${encodeURIComponent(city)}`);
+    const latText = url.searchParams.get('lat'), lonText = url.searchParams.get('lon');
+    if ((latText === null) !== (lonText === null)) return json({ error: 'Incomplete location' }, 400);
+    const latitude = latText === null ? place.latitude : Number(latText);
+    const longitude = lonText === null ? place.longitude : Number(lonText);
+    if (latText !== null && (!/^-?\d+(?:\.\d{1,2})?$/.test(latText) || !/^\d+(?:\.\d{1,2})?$/.test(lonText!) ||
+      latitude < 29 || latitude > 34 || longitude < 34 || longitude > 36))
+      return json({ error: 'Invalid approximate location' }, 400);
+    const cacheKey = new Request(`${url.origin}/api/weather?city=${encodeURIComponent(city)}&lat=${latitude.toFixed(2)}&lon=${longitude.toFixed(2)}`);
     const cache = (caches as CacheStorage & { default: Cache }).default;
     const cached = await cache.match(cacheKey);
     if (cached) return cached;
-    const query = new URLSearchParams({ latitude: String(place.latitude), longitude: String(place.longitude),
-      hourly: 'temperature_2m,shortwave_radiation', timezone: 'GMT', past_days: '2', forecast_days: '4' });
+    const query = new URLSearchParams({ latitude: String(latitude), longitude: String(longitude),
+      hourly: 'temperature_2m,shortwave_radiation', timezone: 'GMT', past_days: '5', forecast_days: '4' });
     try {
       const upstream = await fetch(`https://api.open-meteo.com/v1/forecast?${query}`, {
         signal: AbortSignal.timeout(8000),
       });
       if (!upstream.ok) return json({ error: 'Weather provider unavailable' }, 502);
       const data = await upstream.json() as {
+        latitude?: number; longitude?: number; elevation?: number;
         hourly?: { time?: string[]; temperature_2m?: number[]; shortwave_radiation?: number[] };
         hourly_units?: { temperature_2m?: string; shortwave_radiation?: string };
       };
@@ -51,7 +59,10 @@ export default {
       if (series.some(w => !Number.isFinite(w.ambientC) || !Number.isFinite(w.irradianceWm2) ||
           w.irradianceWm2 < 0 || Number.isNaN(Date.parse(w.timestampUtc))))
         return json({ error: 'Invalid weather measurements' }, 502);
-      const response = json({ city, retrievedAt: new Date().toISOString(), series,
+      const response = json({ city, latitudeApprox: latText === null ? undefined : latitude,
+        longitudeApprox: lonText === null ? undefined : longitude,
+        gridLatitude: data.latitude, gridLongitude: data.longitude, gridElevationM: data.elevation,
+        retrievedAt: new Date().toISOString(), series,
         source: 'Open-Meteo', radiationPlane: 'horizontal',
         notice: 'קרינה אופקית אזורית; אינה מדידה ישירה של הקולט.' });
       ctx.waitUntil(cache.put(cacheKey, response.clone()));
