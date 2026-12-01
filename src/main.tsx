@@ -162,6 +162,7 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
   const [duration, setDuration] = useState(10);
   const [includesPauses, setIncludesPauses] = useState(false);
   const [reportOverride, setReportOverride] = useState<InitialReport | 'saved'>('saved');
+  const [completeToday, setCompleteToday] = useState(false);
   const [result, setResult] = useState<Prediction | null>(null);
   const [forecastRequest, setForecastRequest] = useState<PredictionRequest | null>(null);
   const [resultTargetMs, setResultTargetMs] = useState<number | null>(null);
@@ -180,10 +181,14 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
       const hasRecentObservation = heater.initial_report !== 'unknown' && nowMs - observedMs < 48 * 3_600_000;
       const useSavedReport = reportOverride === 'saved';
       const report = useSavedReport ? (hasRecentObservation ? heater.initial_report : 'unknown') : reportOverride;
-      const startMs = useSavedReport && hasRecentObservation ? observedMs : nowMs;
+      const useTodayHistory = completeToday && report === 'unknown';
+      const midnightLocal = `${israelInputTime(new Date(nowMs)).slice(0, 10)}T00:00`;
+      const startMs = useSavedReport && hasRecentObservation ? observedMs :
+        useTodayHistory ? Date.parse(israelTimeToUtc(midnightLocal)) : nowMs;
       const p = { ...DEFAULTS, capacityL: Number(heater.capacity_l ?? 120),
         heaterW: Number(heater.heater_power_w), collectorAreaM2: Number(heater.collector_area_m2),
-        pipeWaitSeconds: Number(heater.pipe_wait_seconds) };
+        pipeWaitSeconds: Number(heater.pipe_wait_seconds),
+        showerFlowLMin: Number(heater.shower_flow_l_min ?? DEFAULTS.showerFlowLMin) };
       const capacityScenariosL = heater.capacity_l ?
         (heater.capacity_origin === 'user_known' ? undefined :
           [Math.max(30, Number(heater.capacity_l) * .7), Number(heater.capacity_l), Number(heater.capacity_l) * 1.3]) :
@@ -203,6 +208,7 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
         input_snapshot: { createdAt: new Date(nowMs).toISOString(), count, duration,
           effectiveDurationMin, includesPauses, flowTimeShare: SHOWER_FLOW_TIME_SHARE,
           city: heater.city, report, reportOverride,
+          completeToday: useTodayHistory, historyStartAt: useTodayHistory ? new Date(startMs).toISOString() : null,
           observationAt: useSavedReport && hasRecentObservation ? heater.state_observed_at :
             report !== 'unknown' ? new Date(nowMs).toISOString() : null,
           weather, params: p, capacityScenariosL,
@@ -227,6 +233,12 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
           <option value="saved">לפי הדיווח השמור (אם הוא עדכני)</option>
           {Object.entries(labels).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
         </select></label>
+      {(reportOverride === 'unknown' || (reportOverride === 'saved' &&
+        (heater.initial_report === 'unknown' || Date.now() - Date.parse(heater.state_observed_at) >= 48 * 3_600_000))) && <>
+        <label className="choice"><input type="checkbox" checked={completeToday}
+          onChange={e => { setCompleteToday(e.target.checked); setResult(null); }} />כל השימושים במים חמים מאז חצות רשומים ב״אירועים״ (או שלא היה שימוש)</label>
+        <p className="hint">אם זה נכון, נחבר גם את השמש שהייתה היום לפני החישוב. אם אינך בטוח כמה מים נוצלו, השאר ללא סימון.</p>
+      </>}
       <Button className="primary" disabled={busy}>חשב תחזית</Button>
     </form></div>
     <div className="card outcome" aria-live="polite"><span className="eyebrow">ההערכה שלך</span>
@@ -245,7 +257,9 @@ function Forecast({ heater, events, rules, busy, action, openSettings }: { heate
         <details><summary>איך חושבה ההמלצה?</summary>
           <ul>{result.reasons.map(v => <li key={v}>{v}</li>)}</ul>
           <p>מזג אוויר מ־{weather && localTime(new Date(weather.retrievedAt))}. הקרינה היא למשטח אופקי באזור {CITIES[heater.city]}, ולא מדידה על הקולט.</p>
-          <p>מודל {result.trace.model}; דוד {heater.capacity_l ?? 'לא ידוע'} ל׳ ({heater.capacity_origin === 'user_known' ? 'ידוע' : 'משוער'}), גוף חימום {heater.heater_power_w} W.</p>
+          <p>מודל {result.trace.model}; דוד {heater.capacity_l ?? 'לא ידוע'} ל׳ ({heater.capacity_origin === 'user_known' ? 'ידוע' : 'משוער'}), גוף חימום {heater.heater_power_w} W, זרימת מקלחת {heater.shower_flow_l_min ?? DEFAULTS.showerFlowLMin} ל׳ לדקה.</p>
+          {forecastRequest && forecastRequest.startMs !== forecastRequest.nowMs &&
+            <p>החישוב מתחיל ב־{localTime(new Date(forecastRequest.startMs!))} ומתחשב בשמש ובאירועים המדווחים מאז.</p>}
         </details></> : <p className="empty">התחזית תופיע כאן לאחר שתבחר את שעת היעד.</p>}
     </div></section>;
 }
@@ -385,6 +399,7 @@ function Settings({ heater, busy, action, refresh }: { heater: Heater; busy: boo
   const [power, setPower] = useState(String(heater.heater_power_w));
   const [collector, setCollector] = useState(String(heater.collector_area_m2));
   const [pipe, setPipe] = useState(String(heater.pipe_wait_seconds));
+  const [flow, setFlow] = useState(String(heater.shower_flow_l_min ?? DEFAULTS.showerFlowLMin));
   const [report, setReport] = useState<InitialReport>('unknown');
   const [shade, setShade] = useState(heater.shade);
   const [cleanliness, setCleanliness] = useState(heater.cleanliness);
@@ -420,7 +435,8 @@ function Settings({ heater, busy, action, refresh }: { heater: Heater; busy: boo
       const updated = { capacity_l: capacity ? Number(capacity) : null,
         capacity_origin: capacity ? 'user_known' : 'unknown',
         heater_power_w: Number(power), collector_area_m2: Number(collector),
-        pipe_wait_seconds: Number(pipe), shade, cleanliness, configuration_type: configuration };
+        pipe_wait_seconds: Number(pipe), shower_flow_l_min: Number(flow),
+        shade, cleanliness, configuration_type: configuration };
       const { error } = await db!.from('heater_systems').update(updated).eq('id', heater.id);
       if (error) throw error;
       await refresh();
@@ -428,6 +444,8 @@ function Settings({ heater, busy, action, refresh }: { heater: Heater; busy: boo
       <label>נפח ידוע בליטרים<input type="number" min="20" max="2000" value={capacity} onChange={e => setCapacity(e.target.value)} /></label>
       <div className="form-row"><label>הספק גוף חימום (W)<input type="number" min="0" max="10000" value={power} onChange={e => setPower(e.target.value)} /></label>
       <label>שטח קולט משוער (מ״ר)<input type="number" step="0.1" min="0" max="20" value={collector} onChange={e => setCollector(e.target.value)} /></label></div>
+      <label>זרימת המקלחת (ליטרים לדקה)<input type="number" step="0.1" min="1" max="30" required value={flow} onChange={e => setFlow(e.target.value)} /></label>
+      <p className="hint">אם תרצה למדוד: מלא כלי בנפח ידוע כשזרם המקלחת רגיל, וחלק את נפח הכלי בליטרים בזמן המילוי בשניות כפול 60. למשל 5 ליטרים ב־30 שניות הם 10 ליטרים לדקה. הערך 6 הוא הנחה ראשונית.</p>
       <label>המתנה למים חמים בצינור (שניות)<input type="number" min="0" max="600" value={pipe} onChange={e => setPipe(e.target.value)} /></label>
       <details><summary>אפשרויות מתקדמות</summary>
         <label>הצללה<select value={shade} onChange={e => setShade(e.target.value as Heater['shade'])}>
