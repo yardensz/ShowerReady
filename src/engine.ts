@@ -1,6 +1,6 @@
 /** Deterministic, deliberately conservative two-layer thermal model. Internal energy is Wh. */
 export const WATER_WH_PER_L_C = 1.163;
-export const MODEL_VERSION = '0.1.3';
+export const MODEL_VERSION = '0.1.4';
 /** Approximate share of elapsed shower time with water flowing; self-reported survey mean ~79%. */
 export const SHOWER_FLOW_TIME_SHARE = 0.80;
 export type InitialReport = 'cold' | 'low' | 'some' | 'abundant' | 'unknown';
@@ -289,8 +289,10 @@ export function predict(r: PredictionRequest): Prediction {
   const sufficient = (s: (typeof scenarios)[number], heatingMinutes: number) =>
     scenarioSufficient(s, r, heatingMinutes);
   const maxHeatingMin = Math.min(240, Math.ceil((r.targetMs - r.nowMs) / 60_000));
+  const heatingGrid = Array.from({ length: Math.floor(maxHeatingMin / 10) + 1 }, (_, i) => i * 10);
+  if (heatingGrid.at(-1) !== maxHeatingMin) heatingGrid.push(maxHeatingMin);
   const heatingByScenario = scenarios.map(s => {
-    for (let m = 0; m <= maxHeatingMin; m += 10) {
+    for (const m of heatingGrid) {
       if (sufficient(s, m)) return m;
     }
     return null;
@@ -298,7 +300,7 @@ export function predict(r: PredictionRequest): Prediction {
   const possibleHeating = heatingByScenario.filter((m): m is number => m !== null);
   let heatingMinutes: number | null = null;
   if (possibleHeating.length === scenarios.length) {
-    for (let m = Math.max(...possibleHeating); m <= maxHeatingMin; m += 10) {
+    for (const m of heatingGrid.filter(minutes => minutes >= Math.max(...possibleHeating))) {
       if (scenarios.every(s => sufficient(s, m))) { heatingMinutes = m; break; }
     }
   }
