@@ -113,4 +113,29 @@ describe('forecast uncertainty and recorded events', () => {
     const shortHorizon = evaluateHeatingPlan({ ...request, targetMs: time + 20 * 60_000 }, 60);
     expect(shortHorizon.possibleMinutes).toBe(20);
   });
+  it('uses previously observed sunlight only when history is anchored before it', () => {
+    const sunnyWeather = Array.from({ length: 12 }, (_, i) => ({
+      timestampUtc: new Date(time - (8 - i) * 3_600_000).toISOString(),
+      ambientC: 20, irradianceWm2: i > 0 && i <= 8 ? 650 : 0,
+    }));
+    const request = { ...base, targetMs: time + 2 * 3_600_000,
+      showerCount: 2, weather: sunnyWeather,
+      params: { ...p, collectorAreaM2: 2, collectorEfficiency: 0.5 } };
+    const fromNow = predict(request);
+    const fromMorning = predict({ ...request, startMs: time - 8 * 3_600_000 });
+    expect(fromMorning.heatingMinutes).toBeLessThan(fromNow.heatingMinutes!);
+  });
+  it('can use the remaining minutes before the target when they are not a multiple of ten', () => {
+    const request = { ...base, targetMs: time + 25 * 60_000, report: 'cold' as const,
+      showerDurationMin: 3, params: { ...p, capacityL: 30 } };
+    expect(evaluateHeatingPlan(request, 20).sufficientScenarios).toBeLessThan(3);
+    expect(predict(request).heatingMinutes).toBe(25);
+  });
+  it('responds to a measured showerhead flow rate instead of treating six liters per minute as fixed', () => {
+    const request = { ...base, targetMs: time + 3 * 3_600_000, showerCount: 2,
+      report: 'some' as const };
+    const slow = predict({ ...request, params: { ...p, showerFlowLMin: 3 } });
+    const fast = predict({ ...request, params: { ...p, showerFlowLMin: 9 } });
+    expect(slow.heatingMinutes).toBeLessThan(fast.heatingMinutes!);
+  });
 });
