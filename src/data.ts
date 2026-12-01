@@ -19,6 +19,7 @@ export interface Heater {
   id: string; owner_user_id: string; city: City; household_users_count: number | null;
   capacity_l: number | null; capacity_origin: 'user_known' | 'household_prior' | 'unknown';
   heater_power_w: number; collector_area_m2: number; pipe_wait_seconds: number;
+  shower_flow_l_min: number;
   initial_report: InitialReport; state_observed_at: string;
   configuration_type: 'regular' | 'unknown' | 'other';
   shade: 'none' | 'partial' | 'unknown'; cleanliness: 'normal' | 'suspected' | 'unknown';
